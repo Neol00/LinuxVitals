@@ -22,9 +22,10 @@ import platform
 class HardwareDetector:
     """Detects hardware capabilities and system configuration"""
     
-    def __init__(self, logger, cpu_file_search=None):
+    def __init__(self, logger, cpu_file_search=None, gpu_manager=None):
         self.logger = logger
         self.cpu_file_search = cpu_file_search
+        self.gpu_manager = gpu_manager
         
         # Hardware capability flags
         self.is_wsl = False
@@ -225,8 +226,12 @@ class HardwareDetector:
             ]
             has_boost_control = any(os.path.exists(f) for f in boost_files)
             
+            # Check for GPU clock control (any GPU the GPU manager can control)
+            has_gpu_clock_control = bool(
+                self.gpu_manager and self.gpu_manager.controllable_gpus())
+
             # Show control tab if any control capability exists
-            return has_freq_control or has_governor_control or has_boost_control
+            return has_freq_control or has_governor_control or has_boost_control or has_gpu_clock_control
             
         except Exception as e:
             self.logger.error(f"Error determining control tab visibility: {e}")

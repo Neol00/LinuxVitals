@@ -70,6 +70,19 @@ class ConfigManager:
             self.logger.error(f"Error getting setting '{option}' from section '{section}': {e}")
             return default
 
+    def get_options(self, section):
+        # List the options of a section (empty if the section doesn't exist)
+        if not hasattr(self, 'config'):
+            self.load_config()
+        return self.config.options(section) if self.config.has_section(section) else []
+
+    def remove_setting(self, section, option):
+        # Remove a configuration setting, if present, and save the file
+        if not hasattr(self, 'config'):
+            self.load_config()
+        if self.config.has_section(section) and self.config.remove_option(section, option):
+            self.save_config()
+
     def set_setting(self, section, option, value):
         # Set a configuration setting and save it to the file
         if not hasattr(self, 'config'):

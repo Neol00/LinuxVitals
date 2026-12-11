@@ -203,6 +203,17 @@ class SettingsApplier:
             epb = self.config_manager.get_setting('AppliedSettings', 'epb')
             if epb:
                 self.applied_settings["epb"] = epb
+
+            # GPU clocks: gpu_clock_<gpu key> = MHz ("gpu_clock" alone is the
+            # Sky1 setting of earlier versions)
+            gpu_clocks = {}
+            for option in self.config_manager.get_options('AppliedSettings'):
+                if option == 'gpu_clock' or option.startswith('gpu_clock_'):
+                    value = self.config_manager.get_setting('AppliedSettings', option)
+                    if value:
+                        gpu_clocks[option[10:] or 'legacy'] = int(value)
+            if gpu_clocks:
+                self.applied_settings["gpu_clocks"] = gpu_clocks
             
             self.logger.info("Applied settings loaded from config.")
         except Exception as e:
@@ -239,12 +250,29 @@ class SettingsApplier:
             
             if "epb" in self.applied_settings:
                 self.config_manager.set_setting('AppliedSettings', 'epb', self.applied_settings["epb"])
+
+            for key, mhz in self.applied_settings.get("gpu_clocks", {}).items():
+                option = 'gpu_clock' if key == 'legacy' else f'gpu_clock_{key}'
+                self.config_manager.set_setting('AppliedSettings', option, str(mhz))
             
             self.settings_applied = True
             self.update_checkbutton_sensitivity()
             self.logger.info("Applied settings saved to config successfully.")
         except Exception as e:
             self.logger.error(f"Failed to save applied settings: {e}")
+
+    def set_gpu_clock_setting(self, gpu_key, mhz):
+        """Remember a GPU's clock for Apply on Boot; None means default (forget it)."""
+        gpu_clocks = self.applied_settings.setdefault("gpu_clocks", {})
+        # A clock set now replaces the single Sky1 setting of earlier versions
+        if gpu_clocks.pop('legacy', None) is not None:
+            self.config_manager.remove_setting('AppliedSettings', 'gpu_clock')
+        if mhz is None:
+            gpu_clocks.pop(gpu_key, None)
+            self.config_manager.remove_setting('AppliedSettings', f'gpu_clock_{gpu_key}')
+        else:
+            gpu_clocks[gpu_key] = mhz
+        self.save_settings()
 
     def update_checkbutton_sensitivity(self):
         try:
@@ -353,6 +381,11 @@ class SettingsApplier:
                     else:
                         self.logger.error(f"Intel energy_perf_bias files not found for thread {i}")
 
+            gpu_clocks = self.applied_settings.get("gpu_clocks")
+            gpu_manager = getattr(self, 'gpu_manager', None)
+            if gpu_clocks and gpu_manager:
+                commands.extend(gpu_manager.boot_commands(gpu_clocks))
+
             if not commands:
                 self.logger.error("No commands generated to execute.")
                 raise ValueError("No commands to execute.")
@@ -404,9 +437,21 @@ class SettingsApplier:
             if not tmp_script_path:
                 raise Exception("Failed to create command apply script")
 
+            # A GPU clock must be set after cix-gpu-tune.service (cix-gpu-dkms)
+            # has applied its own clocks. That service runs after
+            # multi-user.target, so ordering after it requires hooking into
+            # graphical.target instead (multi-user.target would be a cycle).
+            # After= on a unit that doesn't exist is ignored.
+            if self.applied_settings.get("gpu_clocks"):
+                unit_order = "After=cix-gpu-tune.service\n"
+                wanted_by = "graphical.target"
+            else:
+                unit_order = ""
+                wanted_by = "multi-user.target"
+
             service_content = f"""[Unit]
 Description=Apply LinuxVitals settings
-
+{unit_order}
 [Service]
 Type=oneshot
 ExecStart=/usr/local/bin/apply_linuxvitals_settings.sh
@@ -414,7 +459,7 @@ TimeoutSec=0
 RemainAfterExit=yes
 
 [Install]
-WantedBy=multi-user.target
+WantedBy={wanted_by}
 """
 
             # Write the service content to a temporary file

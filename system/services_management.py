@@ -17,7 +17,9 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import shutil
 import subprocess
+import threading
 import gi
 from typing import Optional, Dict, List, Tuple, Any
 from gi.repository import Gtk, GLib
@@ -51,6 +53,9 @@ class ServicesManager:
         self.services_store = None
         self.services_selection = None
         
+        # Background scan state (see update_services)
+        self._scan_running = False
+
         # Filter options
         self.show_systemd_services = True
         self.show_autostart_apps = True
@@ -58,11 +63,12 @@ class ServicesManager:
         
     def _is_systemctl_available(self) -> bool:
         """Check if systemctl command is available"""
-        try:
-            subprocess.run(['systemctl', '--version'], capture_output=True, timeout=5)
-            return True
-        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-            return False
+        return shutil.which('systemctl') is not None
+
+    @staticmethod
+    def _booted_with_systemd() -> bool:
+        """True if systemd is the running init (same test as sd_booted())"""
+        return os.path.isdir('/run/systemd/system')
 
     def scan_systemd_services(self) -> List[ServiceInfo]:
         """Scan systemd services"""
@@ -73,85 +79,59 @@ class ServicesManager:
                 self.logger.info("systemctl not available, skipping systemd services scan")
                 return services
                 
-            # Get list of all systemd services
+            # Names of all loaded service units
             result = subprocess.run(
-                ['systemctl', 'list-units', '--type=service', '--all', '--no-pager', '--plain'],
+                ['systemctl', 'list-units', '--type=service', '--all',
+                 '--no-pager', '--plain', '--no-legend'],
                 capture_output=True, text=True, timeout=10
             )
-            
-            if result.returncode == 0:
-                lines = result.stdout.strip().split('\n')
-                for line in lines[1:]:  # Skip header
-                    if not line.strip() or line.startswith('●') or 'LOAD' in line:
-                        continue
-                    
-                    parts = line.split()
-                    if len(parts) >= 4:
-                        unit_name = parts[0]
-                        load_state = parts[1]
-                        active_state = parts[2]
-                        sub_state = parts[3]
-                        description = ' '.join(parts[4:]) if len(parts) > 4 else ""
-                        
-                        # Only process .service units
-                        if not unit_name.endswith('.service'):
-                            continue
-                        
-                        service_name = unit_name.replace('.service', '')
-                        
-                        # Get enabled status
-                        enabled = False
-                        try:
-                            enabled_result = subprocess.run(
-                                ['systemctl', 'is-enabled', unit_name],
-                                capture_output=True, text=True, timeout=5
-                            )
-                            enabled = enabled_result.stdout.strip() == 'enabled'
-                        except:
-                            pass
-                        
-                        # Get PID if service is active
-                        pid = None
-                        memory_mb = 0
-                        if active_state == 'active':
-                            try:
-                                pid_result = subprocess.run(
-                                    ['systemctl', 'show', unit_name, '--property=MainPID'],
-                                    capture_output=True, text=True, timeout=5
-                                )
-                                if pid_result.returncode == 0:
-                                    pid_line = pid_result.stdout.strip()
-                                    if '=' in pid_line:
-                                        pid_str = pid_line.split('=')[1]
-                                        if pid_str.isdigit() and pid_str != '0':
-                                            pid = int(pid_str)
-                                            
-                                            # Get memory usage
-                                            memory_result = subprocess.run(
-                                                ['systemctl', 'show', unit_name, '--property=MemoryCurrent'],
-                                                capture_output=True, text=True, timeout=5
-                                            )
-                                            if memory_result.returncode == 0:
-                                                mem_line = memory_result.stdout.strip()
-                                                if '=' in mem_line:
-                                                    mem_str = mem_line.split('=')[1]
-                                                    if mem_str.isdigit():
-                                                        memory_mb = int(mem_str) / ServicesManagerConfig.BYTES_TO_MB
-                            except:
-                                pass
-                        
-                        service_info = ServiceInfo(
-                            name=service_name,
-                            status=active_state,
-                            enabled=enabled,
-                            service_type="systemd",
-                            description=description,
-                            pid=pid,
-                            memory_usage=memory_mb
-                        )
-                        
-                        services.append(service_info)
-            
+            if result.returncode != 0:
+                return services
+            units = [line.split()[0] for line in result.stdout.splitlines()
+                     if line.split() and line.split()[0].endswith('.service')]
+            if not units:
+                return services
+
+            # All properties in one call instead of up to three systemctl
+            # processes per unit. Output: one "Key=Value" block per unit,
+            # blocks separated by blank lines.
+            result = subprocess.run(
+                ['systemctl', 'show', '--no-pager',
+                 '--property=Id,Description,ActiveState,UnitFileState,MainPID,MemoryCurrent',
+                 '--'] + units,
+                capture_output=True, text=True, timeout=30
+            )
+            if result.returncode != 0:
+                self.logger.error(f"systemctl show failed: {result.stderr.strip()}")
+                return services
+
+            for block in result.stdout.split('\n\n'):
+                props = dict(line.split('=', 1) for line in block.splitlines() if '=' in line)
+                unit_name = props.get('Id', '')
+                if not unit_name.endswith('.service'):
+                    continue
+
+                active_state = props.get('ActiveState', 'unknown')
+                pid = None
+                memory_mb = 0
+                main_pid = props.get('MainPID', '0')
+                if active_state == 'active' and main_pid.isdigit() and main_pid != '0':
+                    pid = int(main_pid)
+                    # "[not set]" or UINT64_MAX when memory accounting is off
+                    mem = props.get('MemoryCurrent', '')
+                    if mem.isdigit() and int(mem) < 2**63:
+                        memory_mb = int(mem) / ServicesManagerConfig.BYTES_TO_MB
+
+                services.append(ServiceInfo(
+                    name=unit_name[:-len('.service')],
+                    status=active_state,
+                    enabled=props.get('UnitFileState') == 'enabled',
+                    service_type="systemd",
+                    description=props.get('Description', ''),
+                    pid=pid,
+                    memory_usage=memory_mb
+                ))
+
         except FileNotFoundError:
             self.logger.info("systemctl command not found, skipping systemd services")
         except Exception as e:
@@ -257,30 +237,53 @@ class ServicesManager:
         return services
 
     def update_services(self):
-        """Update the services and autostart applications list"""
+        """Refresh the services and autostart applications list.
+
+        The scan runs systemctl and reads .desktop files, which takes
+        noticeable time, so it runs in a background thread; the results are
+        applied to the list on the GTK main loop. A refresh requested while
+        one is still running is skipped. Returns False so it can be used
+        directly as a one-shot GLib timeout callback.
+        """
+        if self._scan_running:
+            return False
+        self._scan_running = True
+        show_systemd = self.show_systemd_services
+        show_autostart = self.show_autostart_apps
+        threading.Thread(target=self._scan_services_worker,
+                         args=(show_systemd, show_autostart), daemon=True).start()
+        return False
+
+    def _scan_services_worker(self, show_systemd, show_autostart):
+        """Background thread: scan only, no GTK calls"""
+        services = []
+        autostart_apps = []
         try:
-            self.services = []
-            self.autostart_apps = []
-            
-            if self.show_systemd_services:
-                systemd_services = self.scan_systemd_services()
-                self.services.extend(systemd_services)
-                
-                # Also scan init.d as fallback
-                init_services = self.scan_init_services()
-                self.services.extend(init_services)
-            
-            if self.show_autostart_apps:
-                self.autostart_apps = self.scan_autostart_applications()
-            
-            # Update GUI if available
+            if show_systemd:
+                services.extend(self.scan_systemd_services())
+                # init.d scripts only matter without systemd; under systemd
+                # they are wrapped as units already (and running each one
+                # with "status" is slow)
+                if not self._booted_with_systemd():
+                    services.extend(self.scan_init_services())
+            if show_autostart:
+                autostart_apps = self.scan_autostart_applications()
+        except Exception as e:
+            self.logger.error(f"Error scanning services: {e}")
+        GLib.idle_add(self._apply_scan_results, services, autostart_apps)
+
+    def _apply_scan_results(self, services, autostart_apps):
+        """Main loop: take over the scan results and refresh the list"""
+        try:
+            self.services = services
+            self.autostart_apps = autostart_apps
             if self.services_store:
                 self.update_services_tree_view()
-                
-        except FileNotFoundError:
-            self.logger.info("systemctl command not found, skipping systemd services scan")
         except Exception as e:
             self.logger.error(f"Error updating services: {e}")
+        finally:
+            self._scan_running = False
+        return False
 
     def create_services_tree_view(self) -> Gtk.TreeView:
         """Create the services tree view widget"""

@@ -23,8 +23,9 @@ from gi.repository import Gtk
 class MonitorTabManager:
     """Manages the monitor tab creation and layout"""
     
-    def __init__(self, logger, widget_factory, cpu_manager, memory_manager, disk_manager):
+    def __init__(self, logger, widget_factory, cpu_manager, memory_manager, disk_manager, gpu_manager=None):
         self.logger = logger
+        self.gpu_manager = gpu_manager
         self.widget_factory = widget_factory
         self.cpu_manager = cpu_manager
         self.memory_manager = memory_manager
@@ -66,6 +67,10 @@ class MonitorTabManager:
             
             # Create memory graphs section
             self._create_memory_graphs_section(monitor_box)
+
+            # Create GPU graphs section (only if a supported GPU was found)
+            if self.gpu_manager and self.gpu_manager.gpus:
+                self._create_gpu_graphs_section(monitor_box)
             
             # Create disk graphs section
             self._create_disk_graphs_section(monitor_box)
@@ -463,6 +468,69 @@ class MonitorTabManager:
         except Exception as e:
             self.logger.error(f"Error creating memory graphs section: {e}")
     
+    def _create_gpu_graphs_section(self, monitor_box):
+        """Create the GPU monitoring section, one graph per detected GPU"""
+        try:
+            from system.gpu_management import GPUGraphArea
+
+            gpu_header = self.widget_factory.create_label(monitor_box, text="GPU")
+            gpu_header.add_css_class('medium-header')
+            gpu_header.set_margin_top(20)
+            gpu_header.set_margin_bottom(10)
+            gpu_header.set_halign(Gtk.Align.START)
+
+            gpu_graphs_box = self.widget_factory.create_horizontal_box(spacing=20, homogeneous=False)
+            monitor_box.append(gpu_graphs_box)
+
+            for gpu in self.gpu_manager.gpus:
+                gpu_frame = self.widget_factory.create_frame()
+                gpu_frame.set_size_request(280, 120)
+                gpu_frame.set_hexpand(True)
+                gpu_graphs_box.append(gpu_frame)
+
+                gpu_overlay = self.widget_factory.create_overlay()
+                gpu_frame.set_child(gpu_overlay)
+
+                gpu_graph = GPUGraphArea()
+                gpu_graph.set_content_width(280)
+                gpu_graph.set_content_height(120)
+                gpu_overlay.set_child(gpu_graph)
+                gpu.graph = gpu_graph
+
+                labels_box = self.widget_factory.create_vertical_box()
+                labels_box.set_valign(Gtk.Align.FILL)
+                labels_box.set_halign(Gtk.Align.FILL)
+
+                top_row = self.widget_factory.create_horizontal_box(
+                    margin_start=5, margin_end=5, margin_top=5)
+                name_label = self.widget_factory.create_label(top_row, text=gpu.name)
+                name_label.set_halign(Gtk.Align.START)
+                name_label.add_css_class('medium-header')
+                gpu.header_label = name_label
+
+                top_row.append(self.widget_factory.create_horizontal_box(hexpand=True))
+
+                value_label = self.widget_factory.create_label(top_row, text="N/A")
+                value_label.set_halign(Gtk.Align.END)
+                value_label.add_css_class('thick-header')
+                gpu.value_label = value_label
+                labels_box.append(top_row)
+
+                labels_box.append(self.widget_factory.create_vertical_box(vexpand=True))
+
+                bottom_row = self.widget_factory.create_horizontal_box(
+                    margin_start=5, margin_bottom=5)
+                details_label = self.widget_factory.create_label(bottom_row, text="")
+                details_label.set_halign(Gtk.Align.START)
+                details_label.add_css_class('medium-label')
+                gpu.details_label = details_label
+                labels_box.append(bottom_row)
+
+                gpu_overlay.add_overlay(labels_box)
+
+        except Exception as e:
+            self.logger.error(f"Error creating GPU graphs section: {e}")
+
     def _create_disk_graphs_section(self, monitor_box):
         """Create the disk monitoring section with individual graphs per disk"""
         try:

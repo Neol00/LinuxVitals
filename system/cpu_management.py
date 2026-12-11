@@ -836,7 +836,11 @@ class CPUManager:
 
     def read_and_parse_temperature(self):
         # Read and parse the CPU package temperature
-        temp_str = self._read_file_safely(self.cpu_file_search.package_temp_file)
+        # With one sensor per CPU cluster, report the hottest one
+        temp_files = self.cpu_file_search.cpu_temp_files or [self.cpu_file_search.package_temp_file]
+        readings = [self._read_file_safely(path) for path in temp_files]
+        numeric = [r for r in readings if r and r.isdigit()]
+        temp_str = max(numeric, key=int) if numeric else readings[0]
         if temp_str and temp_str.isdigit():
             temp_celsius = int(temp_str) / CPUManagerConfig.TEMP_MILLIDEGREES_TO_CELSIUS
             return temp_str, temp_celsius

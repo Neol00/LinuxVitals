@@ -32,6 +32,7 @@ from core.apply_settings import SettingsApplier
 from ui.settings_window_setup import SettingsWindow
 from system.cpu_management import CPUManager
 from system.memory_management import MemoryManager
+from system.gpu_management import GPUManager
 from system.disk_management import DiskManager
 from system.process_management import ProcessManager
 from system.mounts_management import MountsManager
@@ -90,6 +91,9 @@ class LinuxVitalsApp(Gtk.Application):
             self.widget_factory, self.cpu_file_search, self.privileged_actions, self.settings_applier)
         
         self.memory_manager = MemoryManager(self.logger, self.config_manager)
+        self.gpu_manager = GPUManager(self.logger, self.config_manager,
+                                      self.privileged_actions, self.settings_applier)
+        self.settings_applier.gpu_manager = self.gpu_manager
         self.disk_manager = DiskManager(self.logger, self.config_manager)
         self.process_manager = ProcessManager(self.logger, self.config_manager, self.privileged_actions, self.widget_factory)
         self.process_manager.initialize_cpu_tracking()  # Initialize CPU tracking for accurate percentages
@@ -111,13 +115,13 @@ class LinuxVitalsApp(Gtk.Application):
 
         self.task_scheduler = TaskScheduler(self.logger)
         
-        self.hardware_detector = HardwareDetector(self.logger, self.cpu_file_search)
+        self.hardware_detector = HardwareDetector(self.logger, self.cpu_file_search, self.gpu_manager)
         
         self.dialog_manager = DialogManager(self.logger, self.widget_factory, self.icon_path)
         
         self.monitor_tab_manager = MonitorTabManager(
             self.logger, self.widget_factory, self.cpu_manager,
-            self.memory_manager, self.disk_manager)
+            self.memory_manager, self.disk_manager, self.gpu_manager)
         
         # Pass monitor tab manager to CPU manager for conditional label creation
         self.cpu_manager.set_monitor_tab_manager(self.monitor_tab_manager)
@@ -655,6 +659,10 @@ class LinuxVitalsApp(Gtk.Application):
             
             # Create EPB control section (Intel)
             self.create_epb_control_section()
+
+            # Create a clock control section for every GPU that has one
+            for gpu in self.gpu_manager.controllable_gpus():
+                self.create_gpu_clock_control_section(gpu)
             
         except Exception as e:
             self.logger.error(f"Error creating control widgets: {e}")
@@ -899,6 +907,29 @@ class LinuxVitalsApp(Gtk.Application):
         except Exception as e:
             self.logger.error(f"Error creating governor control section: {e}")
 
+    def create_gpu_clock_control_section(self, gpu):
+        """Create clock control widgets for one GPU"""
+        try:
+            gpu_frame = self.widget_factory.create_frame()
+            gpu_frame.set_label(f"GPU Clock Control: {gpu.name}")
+            self.control_box.append(gpu_frame)
+
+            gpu_box = self.widget_factory.create_vertical_box(
+                margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
+            gpu_frame.set_child(gpu_box)
+
+            gpu.current_clock_label = self.widget_factory.create_label(
+                gpu_box, "Current GPU clock: N/A")
+            self.widget_factory.create_label(gpu_box, f"Select {gpu.control.description.lower()}:")
+            gpu.clock_dropdown = self.widget_factory.create_dropdown(
+                gpu_box, self.gpu_manager.clock_dropdown_values(gpu),
+                lambda dropdown, _param=None, g=gpu: self.gpu_manager.set_gpu_clock(g, dropdown))
+
+            GLib.idle_add(self.gpu_manager.update_current_clock_labels)
+
+        except Exception as e:
+            self.logger.error(f"Error creating GPU clock control section: {e}")
+
     def create_boost_control_section(self):
         """Create CPU boost control widgets"""
         try:
@@ -1073,15 +1104,19 @@ class LinuxVitalsApp(Gtk.Application):
                 self.cpu_manager.schedule_monitor_tasks()
                 self.schedule_memory_tasks()
                 self.schedule_disk_tasks()
+                self.schedule_gpu_tasks()
                 # Immediate update for monitor tab
                 self.memory_manager.update_memory_info()
                 self.memory_manager.update_memory_gui()
                 self.disk_manager.update_disk_stats()
                 self.disk_manager.update_disk_gui()
+                self.gpu_manager.update_gpu_info()
+                self.gpu_manager.update_gpu_gui()
             elif tab_name == "Control":
                 if self.content_stack and hasattr(self.content_stack, 'set_visible_child_name'):
                     self.content_stack.set_visible_child_name("control")
                 self.cpu_manager.schedule_control_tasks()
+                self.gpu_manager.update_current_clock_labels()
             elif tab_name == "Processes":
                 if self.content_stack and hasattr(self.content_stack, 'set_visible_child_name'):
                     self.content_stack.set_visible_child_name("processes")
@@ -1120,6 +1155,16 @@ class LinuxVitalsApp(Gtk.Application):
             self.disk_manager.update_disk_gui()
         interval_ms = self.disk_manager.get_update_interval_ms()
         self.task_scheduler.schedule_task("disk", disk_callback, interval_ms)
+
+    def schedule_gpu_tasks(self):
+        """Schedule GPU monitoring tasks"""
+        if not self.gpu_manager.gpus:
+            return
+        def gpu_callback():
+            self.gpu_manager.update_gpu_info()
+            self.gpu_manager.update_gpu_gui()
+        self.task_scheduler.schedule_task("gpu", gpu_callback,
+                                         self.gpu_manager.get_update_interval_ms())
 
     def schedule_process_tasks(self):
         """Schedule process monitoring tasks"""

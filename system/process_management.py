@@ -626,11 +626,6 @@ class ProcessManager:
             selected_pid = self._save_selection_state()
             scroll_position = self._save_scroll_position()
             
-            # For debugging, let's temporarily disable in-place updates and add logging
-            # to see if the problem is elsewhere
-            self.logger.info("Process tree view update starting...")
-            
-            # Try just updating without clearing first
             self._update_tree_store_without_flashing()
             
             # Restore expansion, selection, and scroll state
@@ -758,98 +753,33 @@ class ProcessManager:
         except Exception as e:
             self.logger.error(f"Error restoring scroll position: {e}")
     
-    def _update_tree_store_in_place(self):
-        """Update the tree store in-place to prevent flashing"""
-        try:
-            # For now, let's try a simpler approach - just update existing rows without adding/removing
-            # This should prevent most flashing while we debug the full implementation
-            
-            # Create a mapping of existing PIDs to their tree iters and data
-            existing_pids = {}
-            
-            def collect_existing_pids(model, path, iter, data):
-                pid = model.get_value(iter, 0)
-                existing_pids[pid] = iter
-                return False
-            
-            self.process_store.foreach(collect_existing_pids, None)
-            
-            # Get current process data
-            current_processes = {}
-            self._flatten_process_tree(self.process_tree, current_processes)
-            
-            # Count how many new processes we have
-            new_processes = 0
-            removed_processes = 0
-            
-            for pid in current_processes:
-                if pid not in existing_pids:
-                    new_processes += 1
-            
-            for pid in existing_pids:
-                if pid not in current_processes:
-                    removed_processes += 1
-            
-            # If there are significant changes in process count, fall back to full rebuild
-            # Otherwise, just update existing processes
-            if new_processes > 5 or removed_processes > 5:
-                self.logger.info(f"Too many process changes (new: {new_processes}, removed: {removed_processes}), falling back to full rebuild")
-                self._fallback_to_full_rebuild()
-                return
-            
-            # Update existing processes only
-            for pid, process_info in current_processes.items():
-                if pid in existing_pids:
-                    tree_iter = existing_pids[pid]
-                    self._update_process_row(tree_iter, process_info)
-            
-            # Only remove a few processes if needed
-            pids_to_remove = []
-            for pid in existing_pids:
-                if pid not in current_processes:
-                    pids_to_remove.append(pid)
-            
-            for pid in pids_to_remove:
-                if pid in existing_pids:
-                    self.process_store.remove(existing_pids[pid])
-            
-            # Add new processes if there are only a few
-            for pid, process_info in current_processes.items():
-                if pid not in existing_pids:
-                    self._add_single_process_to_store(process_info)
-            
-        except Exception as e:
-            self.logger.error(f"Error updating tree store in-place: {e}")
-            self._fallback_to_full_rebuild()
-    
     def _flatten_process_tree(self, process_list, result_dict, parent_pid=None):
-        """Flatten the process tree into a simple PID -> ProcessInfo mapping"""
+        """Flatten the process tree into a PID -> ProcessInfo mapping (parents before children)"""
         for process_info in process_list:
             result_dict[process_info.pid] = process_info
             if process_info.children:
                 self._flatten_process_tree(process_info.children, result_dict, process_info.pid)
-    
+
+    @staticmethod
+    def _row_values(process_info):
+        """Tree store row for a process: PID, Name, CPU %, Memory MB, Status, User, Command Line"""
+        cmdline = process_info.cmdline
+        if len(cmdline) > 100:
+            cmdline = cmdline[:100] + "..."
+        return [
+            process_info.pid,
+            process_info.name,
+            f"{process_info.cpu_percent:.1f}",
+            f"{process_info.memory_mb:.1f}",
+            process_info.status,
+            process_info.user,
+            cmdline,
+        ]
+
     def _update_process_row(self, tree_iter, process_info):
         """Update a single process row in the tree store"""
         try:
-            # Update all columns with new data
-            self.process_store.set(tree_iter, [
-                0,  # PID (shouldn't change)
-                1,  # Name
-                2,  # CPU %
-                3,  # Memory MB
-                4,  # Status
-                5,  # User
-                6   # Command Line
-            ], [
-                process_info.pid,
-                process_info.name,
-                f"{process_info.cpu_percent:.1f}",
-                f"{process_info.memory_mb:.1f}",
-                process_info.status,
-                process_info.user,
-                process_info.cmdline[:100] + "..." if len(process_info.cmdline) > 100 else process_info.cmdline
-            ])
+            self.process_store.set(tree_iter, list(range(7)), self._row_values(process_info))
         except Exception as e:
             self.logger.error(f"Error updating process row: {e}")
     
@@ -864,121 +794,82 @@ class ProcessManager:
             
         except Exception as e:
             self.logger.error(f"Error in fallback rebuild: {e}")
-    
-    def _add_single_process_to_tree(self, process_info):
-        """Add a single process to the tree store in the correct hierarchical position"""
-        try:
-            # Find parent iter if this process has a parent
-            parent_iter = None
-            if process_info.ppid:
-                # Search for parent in the tree
-                def find_parent(model, path, iter, data):
-                    pid = model.get_value(iter, 0)
-                    if pid == process_info.ppid:
-                        data['parent_iter'] = iter
-                        return True  # Stop iteration
-                    return False
 
-                parent_data = {'parent_iter': None}
-                self.process_store.foreach(find_parent, parent_data)
-                parent_iter = parent_data.get('parent_iter')
-
-            # Add the process to the tree
-            cpu_str = f"{process_info.cpu_percent:.1f}"
-            memory_mb_str = f"{process_info.memory_mb:.1f}"
-
-            self.process_store.append(parent_iter, [
-                process_info.pid,
-                process_info.name,
-                cpu_str,
-                memory_mb_str,
-                process_info.status,
-                process_info.user,
-                process_info.cmdline[:100] + "..." if len(process_info.cmdline) > 100 else process_info.cmdline
-            ])
-        except Exception as e:
-            self.logger.error(f"Error adding single process to tree: {e}")
-    
     def _update_tree_store_without_flashing(self):
-        """Simple approach: just update existing data without clearing"""
+        """Bring the tree store in line with self.process_tree without clearing it.
+
+        Rows are tracked as Gtk.TreeRowReference, never as saved TreeIters:
+        removing a row from a Gtk.TreeStore also removes its whole subtree,
+        and using an iter that pointed into that subtree makes GTK free
+        invalid memory and abort the application. A row reference instead
+        reports itself invalid once its row is gone.
+        """
+        store = self.process_store
         try:
-            # Create a mapping of existing PIDs to their tree iters
-            existing_pids = {}
-            
-            def collect_existing_pids(model, path, iter, data):
-                pid = model.get_value(iter, 0)
-                existing_pids[pid] = iter
-                return False
-            
-            self.process_store.foreach(collect_existing_pids, None)
-            self.logger.info(f"Found {len(existing_pids)} existing processes in tree view")
-            
-            # Get current process data
-            current_processes = {}
-            self._flatten_process_tree(self.process_tree, current_processes)
-            self.logger.info(f"Current scan found {len(current_processes)} processes")
-            
-            # Update existing processes with new data
-            updated_count = 0
-            for pid, process_info in current_processes.items():
-                if pid in existing_pids:
-                    tree_iter = existing_pids[pid]
-                    self._update_process_row(tree_iter, process_info)
-                    updated_count += 1
+            current = {}
+            self._flatten_process_tree(self.process_tree, current)
 
-            self.logger.info(f"Updated {updated_count} existing processes")
+            def expected_parent(proc):
+                # Same rule as build_process_tree(): a process whose parent
+                # isn't listed is a root
+                return proc.ppid if proc.ppid and proc.ppid in current else None
 
-            # Remove processes that no longer exist
-            removed_count = 0
-            pids_to_remove = []
-            for pid in existing_pids:
-                if pid not in current_processes:
-                    pids_to_remove.append(pid)
+            def collect_rows():
+                rows = []
+                def collect(model, path, tree_iter, _data):
+                    rows.append((model.get_value(tree_iter, 0),
+                                 Gtk.TreeRowReference.new(model, path)))
+                    return False
+                store.foreach(collect, None)
+                return rows
 
-            # Remove them in reverse order to avoid iterator issues
-            for pid in pids_to_remove:
-                try:
-                    self.process_store.remove(existing_pids[pid])
-                    removed_count += 1
-                except Exception as e:
-                    self.logger.error(f"Error removing process {pid}: {e}")
+            def iter_of(ref):
+                if ref is None or not ref.valid():
+                    return None
+                return store.get_iter(ref.get_path())
 
-            if removed_count > 0:
-                self.logger.info(f"Removed {removed_count} terminated processes")
+            # Pass 1: remove rows of exited processes, rows sitting under the
+            # wrong parent (the process was re-parented) and duplicate rows.
+            # Each removal takes the row's subtree with it; rows that went
+            # that way come back as invalid references and are skipped here.
+            seen = set()
+            for pid, ref in collect_rows():
+                tree_iter = iter_of(ref)
+                if tree_iter is None:
+                    continue
+                proc = current.get(pid)
+                if proc is not None and pid not in seen:
+                    parent_iter = store.iter_parent(tree_iter)
+                    parent_pid = store.get_value(parent_iter, 0) if parent_iter else None
+                    if parent_pid == expected_parent(proc):
+                        seen.add(pid)
+                        continue
+                store.remove(tree_iter)
 
-            # Add new processes in-place to avoid flickering
-            added_count = 0
-            for pid, process_info in current_processes.items():
-                if pid not in existing_pids:
-                    # Add new process to the tree
-                    self._add_single_process_to_tree(process_info)
-                    added_count += 1
+            # Pass 2: update the rows that are left and add the missing ones
+            # (new processes, and live descendants of removed rows). current
+            # lists parents before children, so a parent row always exists
+            # by the time its children are added.
+            refs = dict(collect_rows())
+            for pid, proc in current.items():
+                tree_iter = iter_of(refs.get(pid))
+                if tree_iter is not None:
+                    self._update_process_row(tree_iter, proc)
+                    continue
+                parent_iter = iter_of(refs.get(expected_parent(proc)))
+                new_iter = store.append(parent_iter, self._row_values(proc))
+                refs[pid] = Gtk.TreeRowReference.new(store, store.get_path(new_iter))
 
-            if added_count > 0:
-                self.logger.info(f"Added {added_count} new processes to tree")
-            
         except Exception as e:
-            self.logger.error(f"Error in simplified update: {e}")
+            self.logger.error(f"Error updating process tree store: {e}")
             self._fallback_to_full_rebuild()
 
     def _add_processes_to_store(self, parent_iter, processes):
         """Recursively add processes to the tree store"""
         try:
             for proc in processes:
-                # Format data for display
-                cpu_str = f"{proc.cpu_percent:.1f}"
-                memory_mb_str = f"{proc.memory_mb:.1f}"
-
                 # Add process to store
-                iter = self.process_store.append(parent_iter, [
-                    proc.pid,
-                    proc.name,
-                    cpu_str,
-                    memory_mb_str,
-                    proc.status,
-                    proc.user,
-                    proc.cmdline
-                ])
+                iter = self.process_store.append(parent_iter, self._row_values(proc))
 
                 # Add children recursively
                 if proc.children:

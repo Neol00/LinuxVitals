@@ -149,6 +149,9 @@ class CPUFileSearch:
         # Path to the package temperature file
         self.package_temp_file = None
 
+        # All CPU temperature files; some systems have one sensor per CPU cluster
+        self.cpu_temp_files = []
+
         # Dictionary to hold paths to /proc files
         self.proc_files = {'stat': None, 'cpuinfo': None, 'meminfo': None}
 
@@ -194,6 +197,16 @@ class CPUFileSearch:
 
             # Validate the loaded paths
             self.validate_loaded_paths()
+
+            # Thermal zones are cheap to scan and their numbering can change
+            # between boots, so don't rely on the cached temperature path
+            zone_files = self._find_thermal_zone_files()
+            if zone_files:
+                self.cpu_temp_files = zone_files
+                self.package_temp_file = zone_files[0]
+            elif self.package_temp_file and not os.path.exists(self.package_temp_file):
+                self.package_temp_file = None
+                self.find_thermal_file()
             
         except Exception as e:
             self.logger.error(f"Error loading paths from cache: {e}")
@@ -434,10 +447,11 @@ class CPUFileSearch:
         
         try:
             # First, try thermal zones (most reliable method)
-            thermal_zone_file = self._find_thermal_zone_file()
-            if thermal_zone_file:
-                self.package_temp_file = thermal_zone_file
-                self.logger.info(f"Found thermal zone file: {thermal_zone_file}")
+            zone_files = self._find_thermal_zone_files()
+            if zone_files:
+                self.cpu_temp_files = zone_files
+                self.package_temp_file = zone_files[0]
+                self.logger.info(f"Found CPU thermal zone files: {', '.join(zone_files)}")
                 return
             
             # If thermal zones don't work, search through device tree
@@ -461,40 +475,52 @@ class CPUFileSearch:
         
         self.logger.warning('No thermal files found for CPU temperature monitoring.')
 
-    def _find_thermal_zone_file(self):
-        """Find thermal zone file - most reliable method for most systems"""
-        thermal_zone_base = '/sys/class/thermal/'
-        
+    def _find_thermal_zone_files(self, thermal_zone_base='/sys/class/thermal/'):
+        """Find the CPU thermal zone files - most reliable method for most systems.
+
+        Matches in order of preference:
+          1. The Intel package sensor (type x86_pkg_temp)
+          2. Zones whose firmware description mentions the CPU. ACPI systems
+             often give every zone the type "acpitz" and only name it here,
+             e.g. "CPU Big Cluster 0 (CPU 8-9)"
+          3. Zones whose type is CPU-related, e.g. "cpu-thermal"
+        """
         if not os.path.exists(thermal_zone_base):
-            return None
-        
+            return []
+
+        package, described, typed = [], [], []
         try:
-            # Look for thermal zones
-            for item in os.listdir(thermal_zone_base):
-                if item.startswith('thermal_zone'):
-                    zone_path = os.path.join(thermal_zone_base, item)
-                    temp_file = os.path.join(zone_path, 'temp')
-                    type_file = os.path.join(zone_path, 'type')
-                    
-                    if os.path.exists(temp_file) and os.path.exists(type_file):
-                        try:
-                            with open(type_file, 'r') as f:
-                                zone_type = f.read().strip().lower()
-                                
-                            # Check if this thermal zone is CPU-related
-                            if self._is_cpu_related_thermal(zone_type):
-                                # Verify the temperature file is readable
-                                with open(temp_file, 'r') as f:
-                                    temp_value = f.read().strip()
-                                    if temp_value.isdigit():
-                                        return temp_file
-                        except (IOError, OSError):
-                            continue
-        
+            for item in sorted(os.listdir(thermal_zone_base)):
+                if not item.startswith('thermal_zone'):
+                    continue
+                zone_path = os.path.join(thermal_zone_base, item)
+                temp_file = os.path.join(zone_path, 'temp')
+                # Skip zones that cannot be read
+                if not self._read_sysfs_text(temp_file).isdigit():
+                    continue
+
+                zone_type = self._read_sysfs_text(os.path.join(zone_path, 'type'))
+                description = self._read_sysfs_text(os.path.join(zone_path, 'device', 'description'))
+
+                if zone_type == 'x86_pkg_temp':
+                    package.append(temp_file)
+                elif 'cpu' in description:
+                    described.append(temp_file)
+                elif not description and self._is_cpu_related_thermal(zone_type):
+                    typed.append(temp_file)
+
         except Exception as e:
             self.logger.info(f"Error searching thermal zones: {e}")
-        
-        return None
+
+        return package or described or typed
+
+    def _read_sysfs_text(self, path):
+        """Return the lowercased content of a sysfs file, or '' if unreadable"""
+        try:
+            with open(path, 'r', errors='replace') as f:
+                return f.read().strip('\x00 \n').lower()
+        except (IOError, OSError):
+            return ''
 
     def _search_temperature_files(self, base_path):
         """Search for temperature files in the given path"""
