@@ -37,9 +37,14 @@ class TaskScheduler:
             # Store callback for the run method
             self.task_callbacks[task_name] = callback
             
-            # Schedule new task
-            self.task_ids[task_name] = GLib.timeout_add(interval_ms, self._run_task, task_name)
-            self.logger.info(f"Scheduled {task_name} task with {interval_ms}ms interval")
+            # Whole-second intervals use timeout_add_seconds, which lets GLib
+            # wake up once for all such timers (here and in other programs)
+            if interval_ms % 1000 == 0:
+                self.task_ids[task_name] = GLib.timeout_add_seconds(
+                    interval_ms // 1000, self._run_task, task_name)
+            else:
+                self.task_ids[task_name] = GLib.timeout_add(interval_ms, self._run_task, task_name)
+            self.logger.debug(f"Scheduled {task_name} task with {interval_ms}ms interval")
             
         except Exception as e:
             self.logger.error(f"Error scheduling {task_name} task: {e}")
@@ -51,7 +56,7 @@ class TaskScheduler:
             if task_id:
                 GLib.source_remove(task_id)
                 self.task_ids[task_name] = None
-                self.logger.info(f"Stopped {task_name} task")
+                self.logger.debug(f"Stopped {task_name} task")
                 
         except Exception as e:
             self.logger.error(f"Error stopping {task_name} task: {e}")

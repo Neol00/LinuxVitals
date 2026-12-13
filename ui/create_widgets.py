@@ -128,6 +128,12 @@ class WidgetFactory:
             about_tab_label = Gtk.Label(label=about_tab_name)
             about_tab_label.add_css_class('about-tab-label')
             notebook.append_page(about_tab, about_tab_label)
+            # The About window's tabs split its width evenly: every tab expands
+            # by the same amount, so they are equal when their labels are
+            about_tab_label.set_width_chars(10)
+            page = notebook.get_page(about_tab)
+            page.set_property('tab-expand', True)
+            page.set_property('tab-fill', True)
             return about_tab
         except Exception as e:
             self.logger.error("Failed to create about tab: %s", e)
@@ -171,6 +177,7 @@ class WidgetFactory:
             adjustment = Gtk.Adjustment(lower=from_value, upper=to_value, step_increment=1)
             scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=adjustment)
             scale.set_draw_value(False)  # Don't draw the built-in value
+            self.ignore_scroll(scale)
 
             overlay = Gtk.Overlay()
             label = Gtk.Label()
@@ -575,6 +582,17 @@ class WidgetFactory:
             self.logger.error(f"Failed to create adjustment: {e}")
             return None
 
+    @staticmethod
+    def ignore_scroll(widget):
+        """Let scrolling over a slider scroll the page instead of moving the
+        slider: remove the slider's own scroll handler, so the scroll goes
+        on to the scrolled window around it (smooth and kinetic scrolling
+        included). The slider still moves by dragging, clicking and keys."""
+        controllers = widget.observe_controllers()
+        for controller in [controllers.get_item(i) for i in range(controllers.get_n_items())]:
+            if isinstance(controller, Gtk.EventControllerScroll):
+                widget.remove_controller(controller)
+
     def create_scale_widget(self, orientation=Gtk.Orientation.HORIZONTAL, adjustment=None, **kwargs):
         # Create a new Gtk.Scale widget (different from the overlay scale in create_scale)
         try:
@@ -583,6 +601,7 @@ class WidgetFactory:
             else:
                 scale = Gtk.Scale(orientation=orientation)
             scale.set_draw_value(False)
+            self.ignore_scroll(scale)
             self._set_margins(scale, **kwargs)
             return scale
         except Exception as e:

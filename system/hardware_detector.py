@@ -228,7 +228,8 @@ class HardwareDetector:
             
             # Check for GPU clock control (any GPU the GPU manager can control)
             has_gpu_clock_control = bool(
-                self.gpu_manager and self.gpu_manager.controllable_gpus())
+                self.gpu_manager and (self.gpu_manager.controllable_gpus()
+                                      or self.gpu_manager.offset_gpus()))
 
             # Show control tab if any control capability exists
             return has_freq_control or has_governor_control or has_boost_control or has_gpu_clock_control

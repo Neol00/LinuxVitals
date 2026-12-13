@@ -20,6 +20,28 @@ import os
 import signal
 import subprocess
 import gi
+
+# Disable GTK accessibility bus lookup (must be set before Gtk is imported)
+os.environ.setdefault('GTK_A11Y', 'none')
+
+from gi.repository import GLib
+
+# GTK's X11 backend (seen with GTK 4.24) warns "gdk_frame_timings_submitted()
+# called on submitted frame" whenever a popup such as a dropdown list opens,
+# in any GTK app. It is harmless, so that one message is dropped; everything
+# else goes to GLib's default writer. GLib allows setting the writer only
+# once, before anything is logged, so this runs before Gtk is imported.
+_IGNORED_GTK_MESSAGES = ("gdk_frame_timings_submitted() called on submitted frame",)
+
+def _log_writer(log_level, fields, n_fields, user_data):
+    if log_level & GLib.LogLevelFlags.LEVEL_WARNING:
+        message = GLib.log_writer_format_fields(log_level, fields, False)
+        if any(ignored in message for ignored in _IGNORED_GTK_MESSAGES):
+            return GLib.LogWriterOutput.HANDLED
+    return GLib.log_writer_default(log_level, fields, user_data)
+
+GLib.log_set_writer_func(_log_writer, None)
+
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib, Gdk
 from core.config_setup import ConfigManager
@@ -43,6 +65,7 @@ from core.task_scheduler import TaskScheduler
 from ui.monitor_tab_setup import MonitorTabManager
 from system.hardware_detector import HardwareDetector
 from ui.dialog_manager import DialogManager
+from ui import theme
 
 class LinuxVitalsApp(Gtk.Application):
     def __init__(self):
@@ -67,7 +90,11 @@ class LinuxVitalsApp(Gtk.Application):
         
         # Detect hardware capabilities
         self.hardware_detector.detect_all_capabilities()
-        self.is_tdp_installed()
+
+        # Index of the tab on screen, and whether updates are paused because
+        # the window is minimized or hidden
+        self.current_page_num = 0
+        self.updates_paused = False
 
     def _init_core_components(self):
         """Initialize core application components"""
@@ -94,6 +121,9 @@ class LinuxVitalsApp(Gtk.Application):
         self.gpu_manager = GPUManager(self.logger, self.config_manager,
                                       self.privileged_actions, self.settings_applier)
         self.settings_applier.gpu_manager = self.gpu_manager
+        self.settings_applier.cpu_manager = self.cpu_manager
+        # Rewrite the Apply on Boot script in the same password prompt as a setting
+        self.privileged_actions.boot_update_provider = self.settings_applier.boot_update_command
         self.disk_manager = DiskManager(self.logger, self.config_manager)
         self.process_manager = ProcessManager(self.logger, self.config_manager, self.privileged_actions, self.widget_factory)
         self.process_manager.initialize_cpu_tracking()  # Initialize CPU tracking for accurate percentages
@@ -133,6 +163,7 @@ class LinuxVitalsApp(Gtk.Application):
             self.create_main_interface()
             self.setup_initial_state()
             self.window.present()
+            self.watch_window_visibility()
             
             # Start with monitor tab active
             self.on_tab_switch(None, None, 0)
@@ -178,9 +209,9 @@ class LinuxVitalsApp(Gtk.Application):
                 except Exception as e:
                     self.logger.error(f"Error setting application icon: {e}")
                 
-            # Connect window size change signal
-            self.window.connect("notify::default-width", self.on_window_size_changed)
-            self.window.connect("notify::default-height", self.on_window_size_changed)
+            # Save the window size when the window closes (not on every
+            # resize step, which would rewrite the config file each time)
+            self.window.connect("close-request", self.on_window_size_changed)
                 
         except Exception as e:
             self.logger.error(f"Error setting up main window: {e}")
@@ -359,10 +390,24 @@ class LinuxVitalsApp(Gtk.Application):
             
             # Initialize dark mode checkbutton state to match current theme
             self.settings_window.init_dark_mode_setting()
+
+            # Apply on Boot: the settings window's checkbutton, systemd check
+            # and saved settings (checked against this system once the window shows)
+            self.settings_applier.setup_gui_components()
+            self.settings_applier.load_applied_settings()
+            GLib.idle_add(self.init_apply_on_boot)
             
         except Exception as e:
             self.logger.error(f"Error setting up initial state: {e}")
     
+    def init_apply_on_boot(self):
+        try:
+            self.settings_applier.initialize_settings_file()
+            self.settings_applier.check_saved_settings(self.cpu_file_search.system_changes, self.window)
+        except Exception as e:
+            self.logger.error(f"Error initializing Apply on Boot: {e}")
+        return False
+
     def setup_theme_preference(self):
         """Setup theme preference based on GNOME settings"""
         try:
@@ -391,15 +436,11 @@ class LinuxVitalsApp(Gtk.Application):
                 else:
                     self.logger.info(f"Detected system theme preference: dark={prefer_dark}")
             
-            # Apply the theme preference
-            current_value = settings.get_property("gtk-application-prefer-dark-theme")
-            self.logger.info(f"Current GTK dark theme setting: {current_value}")
-            
-            settings.set_property("gtk-application-prefer-dark-theme", prefer_dark)
-            
-            # Verify the setting was applied
-            new_value = settings.get_property("gtk-application-prefer-dark-theme")
-            self.logger.info(f"Applied theme preference: dark={prefer_dark}, verified: {new_value}")
+            # Apply the theme preference (gtk-interface-color-scheme, or the
+            # older gtk-application-prefer-dark-theme as a fallback)
+            theme.set_dark(settings, prefer_dark)
+            theme.watch_theme_changes(settings)
+            self.logger.info(f"Applied theme preference: dark={prefer_dark}, verified: {theme.is_dark(settings)}")
             
             # Force a style refresh (GTK4 handles this automatically)
             
@@ -446,32 +487,28 @@ class LinuxVitalsApp(Gtk.Application):
             
         return None  # Could not detect
 
+    DEFAULT_WINDOW_SIZE = (1000, 700)
+    OLD_DEFAULT_WINDOW_SIZE = (850, 550)   # saved by older versions on every close
+
     def apply_saved_window_size(self):
-        """Apply saved window size if the feature is enabled"""
+        """Start at the saved size if the window was resized, else the default"""
+        width, height = self.DEFAULT_WINDOW_SIZE
         try:
             remember_size = self.config_manager.get_setting("UI", "remember_window_size", "true").lower() == "true"
-            
             if remember_size:
-                saved_width = int(self.config_manager.get_setting("UI", "window_width", "850"))
-                saved_height = int(self.config_manager.get_setting("UI", "window_height", "550"))
-                
-                # Ensure reasonable minimum sizes
-                width = max(800, saved_width)
-                height = max(500, saved_height)
-                
-                self.window.set_default_size(width, height)
-                self.logger.info(f"Applied saved window size: {width}x{height}")
-            else:
-                # Use default size
-                self.window.set_default_size(850, 550)
-                self.logger.info("Using default window size: 850x550")
-                
+                saved = (int(self.config_manager.get_setting("UI", "window_width", str(width))),
+                         int(self.config_manager.get_setting("UI", "window_height", str(height))))
+                # Older versions saved their default size even when nobody
+                # resized the window; that isn't a size the user chose
+                if saved != self.OLD_DEFAULT_WINDOW_SIZE:
+                    width, height = max(800, saved[0]), max(500, saved[1])
         except (ValueError, Exception) as e:
-            self.logger.warning(f"Error applying saved window size, using defaults: {e}")
-            self.window.set_default_size(850, 550)
+            self.logger.warning(f"Error reading saved window size, using defaults: {e}")
+        self.window.set_default_size(width, height)
+        self.logger.info(f"Window size: {width}x{height}")
 
-    def on_window_size_changed(self, window, param):
-        """Handle window size changes and save if enabled"""
+    def on_window_size_changed(self, window, param=None):
+        """Save the window size, if enabled (called when the window closes)"""
         try:
             remember_size = self.config_manager.get_setting("UI", "remember_window_size", "true").lower() == "true"
             
@@ -484,6 +521,7 @@ class LinuxVitalsApp(Gtk.Application):
                     
         except Exception as e:
             self.logger.warning(f"Error saving window size: {e}")
+        return False  # let the window close
 
     def create_tab_widgets(self):
         """Create widgets for all tabs"""
@@ -575,11 +613,15 @@ class LinuxVitalsApp(Gtk.Application):
         try:
             # Services menu bar (at top of container, outside scrolled window)
             self.create_services_menu_bar()
-            
+
+            # Filter controls right under it, also outside the scrolled
+            # window, so they stay in place while the list scrolls
+            self.create_services_filter_controls()
+
             # Add scrolled window to container
             self.services_container.append(self.services_scrolled)
             
-            # Create grid inside scrolled window for tree view and filter controls
+            # Create grid inside scrolled window for the tree view
             self.services_grid = self.widget_factory.create_grid()
             self.services_scrolled.set_child(self.services_grid)
             
@@ -590,16 +632,13 @@ class LinuxVitalsApp(Gtk.Application):
                 # Connect selection change handler
                 self.services_manager.set_selection_changed_callback(self.on_service_selection_changed)
                 
-                # Services filter controls (at bottom, inside scrolled window)
-                self.create_services_filter_controls()
-                
         except Exception as e:
             self.logger.error(f"Error creating services widgets: {e}")
 
     def create_services_filter_controls(self):
         """Create filter controls for services"""
         try:
-            filter_box = self.widget_factory.create_horizontal_box(spacing=10, margin_start=5, margin_top=5)
+            filter_box = self.widget_factory.create_horizontal_box(spacing=10, margin_start=5, margin_bottom=5)
             
             # Filter checkboxes
             self.systemd_check = self.widget_factory.create_checkbutton(filter_box, "Systemd Services", True)
@@ -611,7 +650,7 @@ class LinuxVitalsApp(Gtk.Application):
             self.autostart_check.connect("toggled", self.on_filter_changed)
             self.running_only_check.connect("toggled", self.on_filter_changed)
             
-            self.services_grid.attach(filter_box, 0, 1, 1, 1)
+            self.services_container.append(filter_box)
             
         except Exception as e:
             self.logger.error(f"Error creating services filter controls: {e}")
@@ -663,6 +702,10 @@ class LinuxVitalsApp(Gtk.Application):
             # Create a clock control section for every GPU that has one
             for gpu in self.gpu_manager.controllable_gpus():
                 self.create_gpu_clock_control_section(gpu)
+
+            # Clock offsets are a separate option (e.g. NVIDIA with Coolbits)
+            for gpu in self.gpu_manager.offset_gpus():
+                self.create_gpu_offset_control_section(gpu)
             
         except Exception as e:
             self.logger.error(f"Error creating control widgets: {e}")
@@ -930,6 +973,64 @@ class LinuxVitalsApp(Gtk.Application):
         except Exception as e:
             self.logger.error(f"Error creating GPU clock control section: {e}")
 
+    def create_gpu_offset_control_section(self, gpu):
+        """Create core/memory clock offset widgets for one GPU"""
+        try:
+            frame = self.widget_factory.create_frame()
+            frame.set_label(f"GPU Clock Offsets: {gpu.name}")
+            self.control_box.append(frame)
+
+            box = self.widget_factory.create_vertical_box(
+                margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
+            frame.set_child(box)
+
+            def offset_text(r, value):
+                return f"{r.label}: {int(value):+d} MHz  (range {r.low:+d} to {r.high:+d} MHz)"
+
+            gpu.offset_scales = {}
+            for r in gpu.offsets.ranges.values():
+                label = self.widget_factory.create_label(box, offset_text(r, r.value))
+                label.set_halign(Gtk.Align.START)
+                adjustment = self.widget_factory.create_adjustment(
+                    lower=r.low, upper=r.high, step_increment=1)
+                scale = self.widget_factory.create_scale_widget(adjustment=adjustment)
+                scale.set_value(r.value)
+                scale.set_round_digits(0)
+                scale.connect("value-changed",
+                              lambda s, r=r, l=label: l.set_text(offset_text(r, s.get_value())))
+                box.append(scale)
+                gpu.offset_scales[r.key] = scale
+
+            buttons = self.widget_factory.create_horizontal_box(spacing=10)
+            box.append(buttons)
+            status = self.widget_factory.create_label(box, gpu.offsets.lasts)
+            status.set_halign(Gtk.Align.START)
+            status.set_wrap(True)
+
+            def apply(values):
+                for b in (apply_button, reset_button):
+                    b.set_sensitive(False)
+                status.set_text("Applying...")
+
+                def done(error):
+                    for b in (apply_button, reset_button):
+                        b.set_sensitive(True)
+                    for key, r in gpu.offsets.ranges.items():   # show what is set now
+                        gpu.offset_scales[key].set_value(r.value)
+                    status.set_text(f"Failed: {error}" if error
+                                    else f"Applied. {gpu.offsets.lasts}")
+                self.gpu_manager.apply_gpu_offsets(gpu, values, done)
+
+            apply_button = self.widget_factory.create_button(
+                buttons, "Apply Offsets",
+                lambda _w: apply({k: int(round(s.get_value())) for k, s in gpu.offset_scales.items()}))
+            reset_button = self.widget_factory.create_button(
+                buttons, "Reset to 0",
+                lambda _w: apply({k: 0 for k in gpu.offset_scales}))
+
+        except Exception as e:
+            self.logger.error(f"Error creating GPU offset control section: {e}")
+
     def create_boost_control_section(self):
         """Create CPU boost control widgets"""
         try:
@@ -956,8 +1057,8 @@ class LinuxVitalsApp(Gtk.Application):
                 max_tdp = self.cpu_manager.get_allowed_tdp_values()
                 if max_tdp:
                     self.create_intel_tdp_widgets(max_tdp)
-            elif self.cpu_file_search.cpu_type == "Other" and self.global_state.is_ryzen_smu_installed():
-                self.create_amd_tdp_widgets()
+            elif self.cpu_file_search.cpu_type == "Other":
+                self.create_amd_power_section()
                 
         except Exception as e:
             self.logger.error(f"Error creating TDP control section: {e}")
@@ -990,62 +1091,216 @@ class LinuxVitalsApp(Gtk.Application):
         except Exception as e:
             self.logger.error(f"Error creating Intel TDP widgets: {e}")
 
-    def create_amd_tdp_widgets(self):
-        """Create AMD TDP control widgets"""
+    # ---- AMD SMU settings (ryzen_smu) ----
+
+    def read_amd_values(self, button=None):
+        """Read the AMD values that need root (one password prompt) and hand
+        them to every section that registered for them"""
+        if button:
+            button.set_sensitive(False)
+
+        def done(ok, result):
+            if button:
+                button.set_sensitive(True)
+            for callback in getattr(self, '_amd_read_callbacks', []):
+                callback(ok, result)
+        self.cpu_manager.read_amd_values(done)
+
+    def _amd_read_button(self, box, on_result):
+        self._amd_read_callbacks = getattr(self, '_amd_read_callbacks', []) + [on_result]
+        return self.widget_factory.create_button(box, "Read Current Values", self.read_amd_values)
+
+    def create_amd_power_section(self):
+        """AMD power limits, temperature limit and power mode, on the CPU
+        families with confirmed commands (see utils/amd_power_limits.py)"""
         try:
-            # AMD TDP control frame
-            tdp_frame = self.widget_factory.create_frame()
-            tdp_frame.set_label("AMD Ryzen TDP Control")
-            self.control_box.append(tdp_frame)
-            
-            tdp_box = self.widget_factory.create_vertical_box(margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
-            tdp_frame.set_child(tdp_box)
-            
-            # TDP scale (common range for AMD)
-            tdp_label = self.widget_factory.create_label(tdp_box, "TDP: 65.0 W")
-            self.tdp_scale = self.widget_factory.create_scale(tdp_box, None, 15.0, 200.0)
-            
-            # Update label on value change and set initial value
-            if self.tdp_scale:
-                self.tdp_scale.set_value(65.0)
-                def update_tdp_label(scale):
-                    tdp_label.set_text(f"TDP: {scale.get_value():.1f} W")
-                self.tdp_scale.connect("value-changed", update_tdp_label)
-            
-            # Apply button
-            self.apply_tdp_button = self.widget_factory.create_button(tdp_box, "Apply TDP", self.cpu_manager.set_ryzen_tdp)
-            
+            from utils import amd_power_limits, amd_smu
+            _codename, family = amd_power_limits.detect()
+            if family is None:
+                return
+            if not amd_smu.driver_loaded():
+                self.logger.info(f"Power limits: {family.name} is supported, but the ryzen_smu driver is not loaded")
+                return
+
+            frame = self.widget_factory.create_frame()
+            frame.set_label("AMD PPT and Temperature Limits" if family.kind == 'desktop' else "AMD Power Limits")
+            self.control_box.append(frame)
+            box = self.widget_factory.create_vertical_box(
+                margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
+            frame.set_child(box)
+
+            # Current values need root: the sliders start at the last applied
+            # value (or a typical one) until "Read Current Values" is used
+            self.settings_applier.load_applied_settings()
+            saved = self.settings_applier.applied_settings.get("amd_power", {})
+            w_low, w_high = self.global_state.TDP_SCALE_MIN, self.global_state.TDP_SCALE_MAX
+            scales = {}
+            for limit in family.limits:
+                celsius = limit.unit == 'C'
+                low, high = (50, 100) if celsius else (w_low, w_high)
+                default = 95 if celsius else (65000 if family.kind == 'desktop' else 25000)
+                start = saved.get(limit.key, default)
+                start = start if celsius else start / 1000
+                label = self.widget_factory.create_label(box, "")
+                label.set_halign(Gtk.Align.START)
+                scale = self.widget_factory.create_scale_widget(
+                    adjustment=self.widget_factory.create_adjustment(lower=low, upper=high, step_increment=1))
+                scale.set_round_digits(0)
+                update = lambda s, l=label, lim=limit, c=celsius: l.set_text(
+                    f"{lim.label}: {s.get_value():.0f} {'°C' if c else 'W'}")
+                scale.connect("value-changed", update)
+                scale.set_value(min(max(start, low), high))
+                update(scale)
+                box.append(scale)
+                scales[limit.key] = (scale, celsius)
+
+            mode_dropdown = None
+            if family.modes:
+                mode_box = self.widget_factory.create_horizontal_box(spacing=10)
+                box.append(mode_box)
+                self.widget_factory.create_label(mode_box, "Power mode:")
+                mode_keys = [None] + sorted(family.modes)
+                mode_dropdown = self.widget_factory.create_dropdown(
+                    mode_box, ["Leave unchanged"] + [amd_power_limits.MODE_LABELS[m] for m in mode_keys[1:]],
+                    lambda *_a: None)
+                if saved.get('mode') in family.modes:
+                    mode_dropdown.set_selected(mode_keys.index(saved['mode']))
+
+            last = ", ".join(f"{k} {v}" if k == 'mode' else f"{k} {v} °C" if k == 'tctl' else f"{k} {v / 1000:g} W"
+                             for k, v in saved.items())
+            notes = [f"{family.name}.", f"Last applied: {last}." if last else "",
+                     "Values last until reboot; use Apply on Boot to keep them.",
+                     f"The power slider range ({w_low}-{w_high} W) is set by tdp_scale_minimum / "
+                     "tdp_scale_maximum in config.ini."]
+            if family.modes:
+                notes.append("The firmware also switches the power mode by itself when AC power is "
+                             "plugged in or out.")
+            status = self.widget_factory.create_label(box, " ".join(n for n in notes if n))
+            status.set_halign(Gtk.Align.START)
+            status.set_wrap(True)
+
+            buttons = self.widget_factory.create_horizontal_box(spacing=10)
+            box.append(buttons)
+
+            def apply(_button):
+                apply_button.set_sensitive(False)
+                status.set_text("Applying...")
+
+                def done(ok, message):
+                    apply_button.set_sensitive(True)
+                    status.set_text(message if ok else f"Not applied: {message}")
+                values = {k: int(round(s.get_value())) * (1 if c else 1000) for k, (s, c) in scales.items()}
+                mode = mode_keys[mode_dropdown.get_selected()] if mode_dropdown else None
+                self.cpu_manager.set_amd_power_limits(values, done, mode=mode)
+
+            apply_button = self.widget_factory.create_button(buttons, "Apply", apply)
+
+            def on_read(ok, result):
+                power = (result or {}).get('power', {})
+                if not ok or not power.get('ok'):
+                    status.set_text(f"Reading failed: {power.get('message') or result or 'canceled'}")
+                    return
+                shown = []
+                for key, (scale, celsius) in scales.items():
+                    watts = power['values'].get(key)
+                    if watts is None:
+                        shown.append(f"{key}: can't be read")
+                    else:
+                        scale.set_value(watts)
+                        shown.append(f"{key}: {watts:g} W")
+                status.set_text("Current values (from the SMU's PM table): " + ", ".join(shown) + ".")
+            self._amd_read_button(buttons, on_read)
+
         except Exception as e:
-            self.logger.error(f"Error creating AMD TDP widgets: {e}")
+            self.logger.error(f"Error creating AMD power limit section: {e}")
+
+    def _offset_row(self, box, title, low, high, saved, apply_fn):
+        """A curve offset slider with Apply / Reset to 0; returns (scale, status label)"""
+        text = lambda v: f"{title}: {int(v):+d}  (range {low:+d} to {high:+d}; negative lowers the voltage)"
+        label = self.widget_factory.create_label(box, text(saved))
+        label.set_halign(Gtk.Align.START)
+        scale = self.widget_factory.create_scale_widget(
+            adjustment=self.widget_factory.create_adjustment(lower=low, upper=high, step_increment=1))
+        scale.set_round_digits(0)
+        scale.set_value(saved)
+        scale.connect("value-changed", lambda s: label.set_text(text(s.get_value())))
+        box.append(scale)
+        buttons = self.widget_factory.create_horizontal_box(spacing=10)
+        box.append(buttons)
+        status = self.widget_factory.create_label(box, f"Last applied: {saved:+d}." if saved else "")
+        status.set_halign(Gtk.Align.START)
+        status.set_wrap(True)
+
+        def apply(value):
+            for b in (apply_button, reset_button):
+                b.set_sensitive(False)
+            status.set_text("Applying...")
+
+            def done(ok, message):
+                for b in (apply_button, reset_button):
+                    b.set_sensitive(True)
+                status.set_text(message if ok else f"Not applied: {message}")
+            apply_fn(value, done)
+
+        apply_button = self.widget_factory.create_button(
+            buttons, "Apply", lambda _w: apply(int(round(scale.get_value()))))
+        reset_button = self.widget_factory.create_button(
+            buttons, "Reset to 0", lambda _w: (scale.set_value(0), apply(0)))
+        return scale, status, buttons
 
     def create_pbo_control_section(self):
-        """Create PBO curve control widgets (AMD only)"""
+        """AMD Curve Optimizer for all CPU cores and the iGPU, on the CPU
+        families with confirmed commands (see utils/amd_curve_optimizer.py)"""
         try:
-            if self.cpu_file_search.cpu_type == "Other" and self.global_state.is_ryzen_smu_installed():
-                # PBO control frame
-                pbo_frame = self.widget_factory.create_frame()
-                pbo_frame.set_label("AMD PBO Curve Optimizer")
-                self.control_box.append(pbo_frame)
-                
-                pbo_box = self.widget_factory.create_vertical_box(margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
-                pbo_frame.set_child(pbo_box)
-                
-                # PBO curve offset scale
-                pbo_label = self.widget_factory.create_label(pbo_box, "Curve Offset: 0")
-                self.pbo_curve_scale = self.widget_factory.create_scale(pbo_box, None, -30, 30, Negative=True)
-                
-                # Update label on value change and set initial value
-                if self.pbo_curve_scale:
-                    self.pbo_curve_scale.set_value(0)
-                    def update_pbo_label(scale):
-                        pbo_label.set_text(f"Curve Offset: {int(scale.get_value())}")
-                    self.pbo_curve_scale.connect("value-changed", update_pbo_label)
-                
-                # Apply button
-                self.apply_pbo_button = self.widget_factory.create_button(pbo_box, "Apply PBO Offset", self.cpu_manager.set_pbo_curve_offset)
-                
+            from utils import amd_curve_optimizer
+            family = amd_curve_optimizer.detect()
+            igpu = amd_curve_optimizer.detect_igpu()
+            if family is None and igpu is None:
+                return
+            name = (family or igpu).name
+            if not amd_curve_optimizer.driver_loaded():
+                self.logger.info(f"Curve Optimizer: {name} is supported, but the ryzen_smu driver is not loaded")
+                return
+
+            frame = self.widget_factory.create_frame()
+            frame.set_label("AMD PBO Curve Optimizer" if family and family.kind == 'desktop'
+                            else "AMD Curve Optimizer")
+            self.control_box.append(frame)
+            box = self.widget_factory.create_vertical_box(
+                margin_start=10, margin_end=10, margin_top=10, margin_bottom=10, spacing=10)
+            frame.set_child(box)
+
+            self.settings_applier.load_applied_settings()
+            applied = self.settings_applier.applied_settings
+            rows = {}
+            if family:
+                rows['cpu'] = self._offset_row(box, "All CPU cores", family.low, family.high,
+                                               applied.get("curve_optimizer", 0), self.cpu_manager.set_curve_optimizer)
+                self.pbo_curve_scale = rows['cpu'][0]
+            if igpu:
+                rows['igpu'] = self._offset_row(box, "Integrated GPU", igpu.low, igpu.high,
+                                                applied.get("igpu_curve_optimizer", 0),
+                                                self.cpu_manager.set_igpu_curve_optimizer)
+
+            note = self.widget_factory.create_label(
+                box, f"{name}. Offsets last until reboot; use Apply on Boot to keep them.")
+            note.set_halign(Gtk.Align.START)
+            note.set_wrap(True)
+
+            def on_read(ok, result):
+                offsets = (result or {}).get('offsets', {})
+                for key, (scale, status, _b) in rows.items():
+                    value = offsets.get('values', {}).get(key) if ok else None
+                    if value is None:
+                        status.set_text("The current offset can't be read on this CPU." if ok
+                                        else f"Reading failed: {result or 'canceled'}")
+                    else:
+                        scale.set_value(value)
+                        status.set_text(f"Current offset (reported by the SMU): {value:+d}.")
+            self._amd_read_button(next(iter(rows.values()))[2], on_read)
+
         except Exception as e:
-            self.logger.error(f"Error creating PBO control section: {e}")
+            self.logger.error(f"Error creating Curve Optimizer control section: {e}")
 
     def create_epb_control_section(self):
         """Create Energy Performance Bias control widgets (Intel only)"""
@@ -1087,31 +1342,59 @@ class LinuxVitalsApp(Gtk.Application):
         except Exception as e:
             self.logger.error(f"Error handling navigation selection: {e}")
 
+    def stop_all_tasks(self):
+        self.task_scheduler.stop_all_tasks()
+        self.cpu_manager.stop_control_tasks()
+
+    def watch_window_visibility(self):
+        """Pause all updates while the window is minimized or hidden"""
+        try:
+            surface = self.window.get_surface()
+            if surface is not None:
+                surface.connect("notify::state", self.on_window_state_changed)
+        except Exception as e:
+            self.logger.warning(f"Cannot watch window state: {e}")
+
+    def on_window_state_changed(self, surface, _param):
+        hidden = Gdk.ToplevelState.MINIMIZED
+        # SUSPENDED (GTK >= 4.12): the compositor says the window is not
+        # visible, e.g. minimized on Wayland or on another workspace
+        hidden |= getattr(Gdk.ToplevelState, 'SUSPENDED', 0)
+        paused = bool(surface.get_state() & hidden)
+        if paused == self.updates_paused:
+            return
+        self.updates_paused = paused
+        if paused:
+            self.logger.info("Window hidden: pausing updates")
+            self.stop_all_tasks()
+        else:
+            self.logger.info("Window visible: resuming updates")
+            self.on_tab_switch(None, None, self.current_page_num)
+
+    def restart_current_tab_tasks(self):
+        """Reschedule the current tab's tasks, e.g. after the interval changed"""
+        if not self.updates_paused:
+            self.on_tab_switch(None, None, self.current_page_num)
+
     def on_tab_switch(self, notebook, page, page_num):
         """Handle tab switching and start/stop appropriate tasks"""
         try:
             tab_name = self.tabs_info[page_num][0] if page_num < len(self.tabs_info) else None
+            self.current_page_num = page_num
             
             # Stop all tasks first
-            self.task_scheduler.stop_all_tasks()
-            self.cpu_manager.stop_monitor_tasks()
-            self.cpu_manager.stop_control_tasks()
+            self.stop_all_tasks()
+            if self.updates_paused:
+                return
             
             # Start appropriate tasks based on selected tab
             if tab_name == "Monitor":
                 if self.content_stack and hasattr(self.content_stack, 'set_visible_child_name'):
                     self.content_stack.set_visible_child_name("monitor")
-                self.cpu_manager.schedule_monitor_tasks()
-                self.schedule_memory_tasks()
-                self.schedule_disk_tasks()
-                self.schedule_gpu_tasks()
-                # Immediate update for monitor tab
-                self.memory_manager.update_memory_info()
-                self.memory_manager.update_memory_gui()
-                self.disk_manager.update_disk_stats()
-                self.disk_manager.update_disk_gui()
-                self.gpu_manager.update_gpu_info()
-                self.gpu_manager.update_gpu_gui()
+                # Immediate update, then one combined task for the whole tab
+                self.update_monitor_tab()
+                self.task_scheduler.schedule_task(
+                    "monitor", self.update_monitor_tab, self.cpu_manager.get_update_interval_ms())
             elif tab_name == "Control":
                 if self.content_stack and hasattr(self.content_stack, 'set_visible_child_name'):
                     self.content_stack.set_visible_child_name("control")
@@ -1140,31 +1423,27 @@ class LinuxVitalsApp(Gtk.Application):
             self.logger.error(f"Error switching tabs: {e}")
 
     # Task Scheduling Methods (using TaskScheduler)
-    def schedule_memory_tasks(self):
-        """Schedule memory monitoring tasks"""
-        def memory_callback():
-            self.memory_manager.update_memory_info()
-            self.memory_manager.update_memory_gui()
-        interval_ms = self.memory_manager.get_update_interval_ms()
-        self.task_scheduler.schedule_task("memory", memory_callback, interval_ms)
+    def update_monitor_tab(self):
+        """One update of everything on the monitor tab.
 
-    def schedule_disk_tasks(self):
-        """Schedule disk monitoring tasks"""
-        def disk_callback():
-            self.disk_manager.update_disk_stats()
-            self.disk_manager.update_disk_gui()
-        interval_ms = self.disk_manager.get_update_interval_ms()
-        self.task_scheduler.schedule_task("disk", disk_callback, interval_ms)
-
-    def schedule_gpu_tasks(self):
-        """Schedule GPU monitoring tasks"""
-        if not self.gpu_manager.gpus:
-            return
-        def gpu_callback():
-            self.gpu_manager.update_gpu_info()
-            self.gpu_manager.update_gpu_gui()
-        self.task_scheduler.schedule_task("gpu", gpu_callback,
-                                         self.gpu_manager.get_update_interval_ms())
+        CPU, memory, disk and GPU are updated in the same main loop
+        iteration, so GTK lays out and paints the window once per interval
+        instead of once for each of them."""
+        self.cpu_manager.update_monitor()
+        for update in (self.memory_manager.update_memory_info,
+                       self.memory_manager.update_memory_gui,
+                       self.disk_manager.update_disk_stats,
+                       self.disk_manager.update_disk_gui):
+            try:
+                update()
+            except Exception as e:
+                self.logger.error(f"Error updating monitor tab: {e}")
+        if self.gpu_manager.gpus:
+            try:
+                self.gpu_manager.update_gpu_info()
+                self.gpu_manager.update_gpu_gui()
+            except Exception as e:
+                self.logger.error(f"Error updating GPU info: {e}")
 
     def schedule_process_tasks(self):
         """Schedule process monitoring tasks"""
@@ -1313,7 +1592,8 @@ class LinuxVitalsApp(Gtk.Application):
         """Handle process selection changes"""
         try:
             model, tree_iter = selection.get_selected()
-            has_selection = tree_iter is not None
+            # rows that aren't processes (zram devices) have PIDs below 0
+            has_selection = tree_iter is not None and model.get_value(tree_iter, 0) > 0
             self.set_process_buttons_visible(has_selection)
         except Exception as e:
             self.logger.error(f"Error handling process selection change: {e}")
@@ -1367,8 +1647,6 @@ class LinuxVitalsApp(Gtk.Application):
                 self.gui_components.add_widget("apply_tdp_button", self.apply_tdp_button)
             if hasattr(self, 'pbo_curve_scale'):
                 self.gui_components.add_widget("pbo_curve_scale", self.pbo_curve_scale)
-            if hasattr(self, 'apply_pbo_button'):
-                self.gui_components.add_widget("apply_pbo_button", self.apply_pbo_button)
             if hasattr(self, 'epb_dropdown'):
                 self.gui_components.add_widget("epb_dropdown", self.epb_dropdown)
                 
@@ -1382,67 +1660,6 @@ class LinuxVitalsApp(Gtk.Application):
         except Exception as e:
             self.logger.error(f"Error adding widgets to GUI components: {e}")
 
-    def is_tdp_installed(self):
-        """Check if TDP control is available"""
-        try:
-            # Check for AMD RyzenAdj
-            if self._check_command_available("ryzenadj"):
-                self.logger.info("AMD RyzenAdj TDP control detected")
-                return True
-            
-            # Check for Intel undervolt tools
-            if self._check_command_available("intel-undervolt"):
-                self.logger.info("Intel Undervolt TDP control detected")
-                return True
-            
-            # Check for MSR access (required for most TDP tools)
-            if os.path.exists("/dev/cpu/0/msr"):
-                self.logger.info("MSR access available for TDP control")
-                return True
-            
-            # Check for RAPL (Running Average Power Limit) interface
-            rapl_paths = [
-                "/sys/class/powercap/intel-rapl",
-                "/sys/devices/virtual/powercap/intel-rapl"
-            ]
-            
-            for rapl_path in rapl_paths:
-                if os.path.exists(rapl_path):
-                    # Check if we have writeable RAPL controls
-                    for item in os.listdir(rapl_path):
-                        item_path = os.path.join(rapl_path, item)
-                        if os.path.isdir(item_path):
-                            power_limit_file = os.path.join(item_path, "constraint_0_power_limit_uw")
-                            if os.path.exists(power_limit_file) and os.access(power_limit_file, os.W_OK):
-                                self.logger.info("RAPL TDP control interface detected")
-                                return True
-            
-            # Check for AMD P-State driver which supports some TDP features
-            amd_pstate_path = "/sys/devices/system/cpu/amd_pstate"
-            if os.path.exists(amd_pstate_path):
-                self.logger.info("AMD P-State driver detected (limited TDP support)")
-                return True
-            
-            self.logger.info("No TDP control mechanisms detected")
-            return False
-            
-        except Exception as e:
-            self.logger.error(f"Error checking TDP availability: {e}")
-            return False
-    
-    def _check_command_available(self, command):
-        """Check if a command is available in PATH"""
-        try:
-            result = subprocess.run(
-                ["which", command], 
-                capture_output=True, 
-                text=True, 
-                timeout=5
-            )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
-            return False
-    
     def update_frequency_display_units(self):
         """Update all frequency labels when MHz/GHz preference changes"""
         try:

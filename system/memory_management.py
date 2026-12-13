@@ -20,6 +20,7 @@ import os
 import gi
 from typing import Optional, Dict, List, Tuple, Any
 from gi.repository import Gtk, GLib
+from ui.theme import CachedThemeColors
 
 class MemoryManagerConfig:
     DEFAULT_UPDATE_INTERVAL = 1.0
@@ -187,12 +188,13 @@ class MemoryManager:
         except:
             return "Memory: N/A"
 
-class MemoryGraphArea(Gtk.DrawingArea):
+class MemoryGraphArea(CachedThemeColors, Gtk.DrawingArea):
     """Memory usage graph widget similar to CPU graph"""
     def __init__(self, graph_type="memory"):
         super().__init__()
         self.graph_type = graph_type
         self.usage_history = [0] * 60  # Store 60 seconds of history
+        self._flat = False  # history all one value (first update always draws)
         self.set_draw_func(self.draw)
         
         # Get style context for theme colors
@@ -265,13 +267,17 @@ class MemoryGraphArea(Gtk.DrawingArea):
                 }
 
     def update(self, usage):
+        was_flat = self._flat
         self.usage_history.pop(0)
         self.usage_history.append(usage)
-        self.queue_draw()
+        self._flat = min(self.usage_history) == max(self.usage_history)
+        # A flat history that stays flat draws the same picture: skip the redraw
+        if not (was_flat and self._flat) or self.theme_changed():
+            self.queue_draw()
 
     def draw(self, area, cr, width, height):
-        # Get theme-appropriate colors
-        colors = self.get_theme_colors()
+        # Theme colors, looked up again only after a theme change
+        colors = self.theme_colors()
         
         # Background
         cr.set_source_rgb(*colors['background'])

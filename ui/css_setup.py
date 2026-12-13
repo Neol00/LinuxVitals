@@ -47,7 +47,7 @@ class CssManager:
 
         .about-tab-label {
             font-size: 11pt;
-            padding: 5px 70px;
+            padding: 5px 0;
         }
 
         scrollbar slider {
@@ -188,17 +188,26 @@ class CssManager:
         else:
             self.css_provider = Gtk.CssProvider()
 
+        self._loaded_css = None
+        self._provider_added = False
+
         # Apply the default system CSS on startup
         self.apply_css(self.CSS_SYSTEM)
 
     def apply_css(self, css_data):
-        # Apply the provided CSS data to the application
+        # Apply the provided CSS data to the application. Loading CSS makes
+        # GTK restyle every widget, so the same CSS isn't loaded again
+        if css_data == self._loaded_css:
+            return
         self.css_provider.load_from_data(css_data.encode())
-        Gtk.StyleContext.add_provider_for_display(
-            Gdk.Display.get_default(),
-            self.css_provider,
-            Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
-        )
+        if not self._provider_added:
+            Gtk.StyleContext.add_provider_for_display(
+                Gdk.Display.get_default(),
+                self.css_provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+            self._provider_added = True
+        self._loaded_css = css_data
 
     def apply_custom_styles(self):
         # Apply basic system CSS while respecting system theme

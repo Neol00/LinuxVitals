@@ -19,6 +19,7 @@
 import os
 import shutil
 import subprocess
+from utils.list_store_sync import sync_list_store
 import threading
 import gi
 from typing import Optional, Dict, List, Tuple, Any
@@ -53,6 +54,8 @@ class ServicesManager:
         self.services_store = None
         self.services_selection = None
         
+        self._shown_rows = None  # rows last written to services_store
+
         # Background scan state (see update_services)
         self._scan_running = False
 
@@ -346,9 +349,6 @@ class ServicesManager:
             if not self.services_store:
                 return
             
-            # Clear existing data
-            self.services_store.clear()
-            
             # Combine services and autostart apps
             all_items = []
             
@@ -365,13 +365,13 @@ class ServicesManager:
             # Sort by name
             all_items.sort(key=lambda x: x.name.lower())
             
-            # Add to store
+            rows = []
             for item in all_items:
                 enabled_str = "Yes" if item.enabled else "No"
                 pid_str = str(item.pid) if item.pid else ""
                 memory_str = f"{item.memory_usage:.1f}" if item.memory_usage > 0 else ""
                 
-                self.services_store.append([
+                rows.append([
                     item.name,
                     item.service_type,
                     item.status,
@@ -380,6 +380,8 @@ class ServicesManager:
                     pid_str,
                     memory_str
                 ])
+
+            self._shown_rows = sync_list_store(self.services_store, rows, self._shown_rows)
                 
         except Exception as e:
             self.logger.error(f"Error updating services tree view: {e}")

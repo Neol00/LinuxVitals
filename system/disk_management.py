@@ -24,6 +24,8 @@ from typing import Dict, List, Tuple, Optional
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib, Gdk
 import cairo
+from ui import theme
+from ui.theme import CachedThemeColors
 
 class DiskInfo:
     """Class to represent disk information and I/O statistics"""
@@ -56,11 +58,12 @@ class DiskInfo:
         self.warmup_start_time = time.time()
         self.warmup_complete = False
 
-class DiskGraphArea(Gtk.DrawingArea):
+class DiskGraphArea(CachedThemeColors, Gtk.DrawingArea):
     """Custom drawing area for disk I/O graphs"""
     def __init__(self, disk_info):
         super().__init__()
         self.disk_info = disk_info
+        self._flat = False
         self.set_draw_func(self.draw)
         
         # Get style context for theme colors
@@ -124,9 +127,18 @@ class DiskGraphArea(Gtk.DrawingArea):
                 'outline': (0.4, 0.4, 0.4)
             }
 
+    def refresh(self):
+        """Redraw unless the graph was flat (idle disk) and still is"""
+        info = self.disk_info
+        flat = (min(info.read_history) == max(info.read_history)
+                and min(info.write_history) == max(info.write_history))
+        if not (flat and self._flat) or self.theme_changed():
+            self.queue_draw()
+        self._flat = flat
+
     def draw(self, area, cr, width, height):
-        # Get theme-appropriate colors
-        colors = self.get_theme_colors()
+        # Theme colors, looked up again only after a theme change
+        colors = self.theme_colors()
         
         # Background
         cr.set_source_rgb(*colors['background'])
@@ -251,6 +263,11 @@ class DiskManager:
         
         # Task management
         self.update_task_id = None
+
+        # Details label colors (per theme) and last markup set on each label
+        self._label_colors = None
+        self._label_colors_gen = -1
+        self._details_markup = {}
         
         # Detect if we're in a virtualized environment
         self.is_virtualized = self._detect_virtualization()
@@ -608,7 +625,7 @@ class DiskManager:
             for device_name, disk_info in self.disks.items():
                 # Update graph
                 if hasattr(self, 'disk_graphs') and device_name in self.disk_graphs:
-                    self.disk_graphs[device_name].queue_draw()
+                    self.disk_graphs[device_name].refresh()
 
                 # Update usage labels (total throughput) with dynamic units
                 if hasattr(self, 'disk_usage_labels') and device_name in self.disk_usage_labels:
@@ -619,8 +636,10 @@ class DiskManager:
                 if hasattr(self, 'disk_details_labels') and device_name in self.disk_details_labels:
                     # Get theme colors
                     label = self.disk_details_labels[device_name]
-                    style_context = label.get_style_context()
-                    colors = DiskManagerConfig.get_disk_colors(style_context)
+                    if self._label_colors_gen != theme.generation():
+                        self._label_colors = DiskManagerConfig.get_disk_colors(label.get_style_context())
+                        self._label_colors_gen = theme.generation()
+                    colors = self._label_colors
 
                     read_speed_str = DiskManagerConfig.format_bytes_per_sec(disk_info.read_bytes_per_sec)
                     write_speed_str = DiskManagerConfig.format_bytes_per_sec(disk_info.write_bytes_per_sec)
@@ -631,7 +650,9 @@ class DiskManager:
                         f"<span foreground='{colors['read']}'>Read</span>: {read_speed_str} | "
                         f"<span foreground='{colors['write']}'>Write</span>: {write_speed_str}"
                     )
-                    label.set_markup(details_markup)
+                    if self._details_markup.get(device_name) != details_markup:
+                        self._details_markup[device_name] = details_markup
+                        label.set_markup(details_markup)
 
         except Exception as e:
             self.logger.error(f"Error updating disk GUI: {e}")

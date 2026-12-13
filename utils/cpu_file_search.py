@@ -18,6 +18,126 @@
 
 import os
 import json
+from utils import system_fingerprint
+
+CACHE_DIR = os.path.join(os.path.expanduser("~"), ".cache", "LinuxVitals")
+CACHE_FILE = os.path.join(CACHE_DIR, "directory_cache.json")
+CACHE_VERSION = 2
+
+# Per-thread files: the search's own key -> the key in the cache file
+THREAD_FILE_KEYS = {
+    'governor_files': 'governor',
+    'available_governors_files': 'available_governors',
+    'speed_files': 'current_speed',
+    'scaling_min_files': 'min_speed_limit',
+    'scaling_max_files': 'max_speed_limit',
+    'cpuinfo_min_files': 'hardware_min_speed',
+    'cpuinfo_max_files': 'hardware_max_speed',
+    'boost_files': 'boost',
+    'package_throttle_time_files': 'throttle_time',
+    'epb_files': 'energy_perf_bias',
+}
+
+CACHE_ABOUT = ("Paths LinuxVitals found on this system. Safe to edit by hand: change a path, "
+               "or set it to null or remove it to leave a feature out. The file is searched and "
+               "written again when the 'system' section no longer matches (kernel, firmware or "
+               "hardware change), which also replaces hand edits; delete the file to search again.")
+
+
+def read_cache_file(path=CACHE_FILE):
+    """The cache file as written (sections), or None"""
+    try:
+        with open(path) as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else None
+    except FileNotFoundError:
+        return None
+
+
+def write_cache_file(data, path=CACHE_FILE):
+    """Write the whole file at once, so a reader never sees half of it"""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, 'w') as f:
+        json.dump(data, f, indent=2)
+        f.write('\n')
+    os.replace(tmp, path)
+
+
+def read_section(name, path=CACHE_FILE):
+    """One section of the cache file (e.g. 'gpu'), or {}"""
+    try:
+        data = read_cache_file(path) or {}
+    except (OSError, ValueError):
+        return {}
+    section = data.get(name)
+    return section if isinstance(section, dict) else {}
+
+
+def write_section(name, section, path=CACHE_FILE):
+    """Replace one section, keeping the rest of the file. Only into a file
+    in the current format: an old or broken file is left to the CPU search,
+    which rewrites it."""
+    data = read_cache_file(path)
+    if not data or data.get('version') != CACHE_VERSION:
+        return False
+    data[name] = section
+    write_cache_file(data, path)
+    return True
+
+
+def to_cache_file(paths):
+    """The search's paths -> the sectioned, hand-editable file layout"""
+    cpu_files = {key: {int(t): path for t, path in (files or {}).items()}
+                 for key, files in (paths.get('cpu_files') or {}).items()}
+    threads = sorted({int(t) for files in cpu_files.values() for t in files})
+    return {
+        "about": CACHE_ABOUT,
+        "version": CACHE_VERSION,
+        "cpu": {
+            "directory": paths.get('cpu_directory'),
+            "intel_turbo_switch": paths.get('intel_boost_path'),
+            "temperature": paths.get('package_temp_file'),
+            "threads": {
+                str(t): {name: cpu_files[key][t]
+                         for key, name in THREAD_FILE_KEYS.items()
+                         if t in cpu_files.get(key, {})}
+                for t in threads
+            },
+            "cache_sizes": paths.get('cache_files', {}),
+        },
+        "intel_power_limit": {
+            "limit": (paths.get('intel_tdp_files') or {}).get('tdp'),
+            "max_limit": (paths.get('intel_tdp_files') or {}).get('max_tdp'),
+        },
+        "proc": paths.get('proc_files', {}),
+        "gpu": {"names": {}},
+        "system": paths.get('fingerprint'),
+    }
+
+
+def from_cache_file(data):
+    """The cache file (either layout) -> the search's paths"""
+    if data.get('version') != CACHE_VERSION:
+        return data            # the old flat layout already is the search's own
+    cpu = data.get('cpu') or {}
+    cpu_files = {key: {} for key in THREAD_FILE_KEYS}
+    for thread, files in (cpu.get('threads') or {}).items():
+        for key, name in THREAD_FILE_KEYS.items():
+            if (files or {}).get(name):
+                cpu_files[key][int(thread)] = files[name]
+    power = data.get('intel_power_limit') or {}
+    return {
+        "cpu_directory": cpu.get('directory'),
+        "cpu_files": cpu_files,
+        "intel_boost_path": cpu.get('intel_turbo_switch'),
+        "package_temp_file": cpu.get('temperature'),
+        "proc_files": {'stat': None, 'cpuinfo': None, 'meminfo': None, **(data.get('proc') or {})},
+        "intel_tdp_files": {'tdp': power.get('limit'), 'max_tdp': power.get('max_limit')},
+        "cache_files": cpu.get('cache_sizes') or {},
+        "fingerprint": data.get('system'),
+    }
+
 
 class DirectoryCache:
     def __init__(self, logger):
@@ -28,34 +148,28 @@ class DirectoryCache:
         self.cache = {}
 
         # Cache directory and file name
-        self.cache_dir_path = os.path.join(os.path.expanduser("~"), ".cache", "LinuxVitals")
-        self.cache_file_path = os.path.join(self.cache_dir_path, "directory_cache.json")
-
-        # Ensure the cache directory exists
-        self.ensure_cache_directory()
-
-    def ensure_cache_directory(self):
-        # Create the cache directory if it doesn't exist
-        try:
-            os.makedirs(self.cache_dir_path, exist_ok=True)
-        except Exception as e:
-            self.logger.error(f"Failed to create cache directory: {e}")
+        self.cache_dir_path = CACHE_DIR
+        self.cache_file_path = CACHE_FILE
 
     def save_directories_to_file(self, directories):
         # Save the discovered directories and file paths to the cache file
         try:
-            with open(self.cache_file_path, 'w') as cache_file:
-                json.dump(directories, cache_file)
+            write_cache_file(to_cache_file(directories), self.cache_file_path)
         except Exception as e:
             self.logger.error(f"Failed to save directories and file paths: {e}")
 
     def load_directories_from_file(self):
         # Load the discovered directories and file paths from the cache file
         try:
-            if os.path.exists(self.cache_file_path):
-                with open(self.cache_file_path, 'r') as cache_file:
-                    directories = json.load(cache_file)
-                    return directories
+            data = read_cache_file(self.cache_file_path)
+            if data:
+                if data.get('version') != CACHE_VERSION:
+                    # an older layout: use it, and write it in the current one
+                    self.save_directories_to_file(data)
+                return from_cache_file(data)
+        except ValueError as e:
+            self.logger.error(f"The cache file {self.cache_file_path} is not valid JSON "
+                              f"({e}); searching again")
         except Exception as e:
             self.logger.error(f"Failed to load directories and file paths: {e}")
         return None
@@ -161,8 +275,20 @@ class CPUFileSearch:
         # Dictionary to hold cache size files
         self.cache_files = {}
 
-        # Load paths from cache
+        # The kernel and hardware this runs on, and what changed since the
+        # cache was made (empty if nothing did, or there was no cache)
+        self.fingerprint = system_fingerprint.fingerprint()
+        self.system_changes = []
+
+        # Load paths from cache, unless the kernel or hardware changed since
         cached_directories = self.directory_cache.load_directories_from_file()
+        if cached_directories and cached_directories.get("fingerprint") != self.fingerprint:
+            old = cached_directories.get("fingerprint")
+            self.system_changes = (system_fingerprint.describe_changes(old, self.fingerprint)
+                                   if old else ["no system fingerprint in the cache (older version)"])
+            self.logger.info("System changed since the CPU files were searched, searching again: "
+                             + "; ".join(self.system_changes))
+            cached_directories = None
         if cached_directories:
             self.load_paths_from_cache(cached_directories)
         else:
@@ -310,6 +436,7 @@ class CPUFileSearch:
                 "proc_files": self.proc_files,
                 "intel_tdp_files": self.intel_tdp_files,
                 "cache_files": self.cache_files,
+                "fingerprint": self.fingerprint,
             }
             self.directory_cache.save_directories_to_file(directories_to_save)
         except Exception as e:
@@ -390,8 +517,14 @@ class CPUFileSearch:
             self.logger.error(f"Error finding thermal throttle files for thread {thread_index}: {e}")
 
     def find_proc_files(self, base_path='/proc/'):
-        # Find necessary /proc files
+        # Find necessary /proc files; they live directly in /proc
         proc_file_names = ['stat', 'cpuinfo', 'meminfo']
+        for file_name in proc_file_names:
+            path = os.path.join(base_path, file_name)
+            if os.path.isfile(path):
+                self.proc_files[file_name] = path
+        if all(self.proc_files.get(name) for name in proc_file_names):
+            return
         need_to_find = set(proc_file_names)
         try:
             found_files = 0
@@ -685,22 +818,23 @@ class CPUFileSearch:
             'tdp': 'constraint_0_power_limit_uw',
             'max_tdp': 'constraint_0_max_power_uw'
         }
+        # The package power domain (RAPL zone 0) is always at one of these;
+        # this used to walk all of /sys (~10000 directories) to find it
+        rapl_dirs = [
+            '/sys/class/powercap/intel-rapl:0',
+            '/sys/devices/virtual/powercap/intel-rapl/intel-rapl:0',
+        ]
         try:
-            for root, dirs, files in os.walk('/sys/'):
-                if 'intel-rapl:0' in root:
-                    cached = self.directory_cache.get(root)
-                    if not cached:
-                        self.directory_cache.add(root, dirs, files)
-                    else:
-                        files = cached['files']
-
-                    found_files = 0
-                    for key, file_name in tdp_file_names.items():
-                        if file_name in files:
-                            self.intel_tdp_files[key] = os.path.join(root, file_name)
-                            found_files += 1
-                    if found_files == len(tdp_file_names):
-                        return
+            for rapl_dir in rapl_dirs:
+                if not os.path.isdir(rapl_dir):
+                    continue
+                rapl_dir = os.path.realpath(rapl_dir)
+                for key, file_name in tdp_file_names.items():
+                    path = os.path.join(rapl_dir, file_name)
+                    if os.path.exists(path):
+                        self.intel_tdp_files[key] = path
+                if all(self.intel_tdp_files.get(key) for key in tdp_file_names):
+                    return
         except Exception as e:
             self.logger.error(f"Error finding Intel TDP control file: {e}")
 

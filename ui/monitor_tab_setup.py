@@ -233,6 +233,7 @@ class MonitorTabManager:
 
             row = 0
             info_items = [
+                ("CPU", cpu_info.get("CPU Name")),
                 ("Architecture", cpu_info.get("Architecture")),
                 ("Physical Cores", cpu_info.get("Physical Cores")),
                 ("Threads", cpu_info.get("Virtual Cores (Threads)")),
@@ -549,9 +550,7 @@ class MonitorTabManager:
             if not hasattr(self.disk_manager, 'disk_details_labels'):
                 self.disk_manager.disk_details_labels = {}
             
-            # Discover disks first to know what we're working with
-            self.disk_manager.discover_disks()
-            
+            # (DiskManager discovered the disks when it was created)
             self.logger.info(f"Creating disk graphs for {len(self.disk_manager.disks)} discovered disks: {list(self.disk_manager.disks.keys())}")
             
             # Create a graph for each discovered disk

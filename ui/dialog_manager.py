@@ -66,7 +66,7 @@ class DialogManager:
             # Application icon
             if self.icon_path:
                 icon = self.widget_factory.create_image(file_path=self.icon_path)
-                icon.set_size_request(128, 128)
+                icon.set_pixel_size(128)   # Gtk.Image draws at icon size (16 px) unless told otherwise
                 about_fixed.put(icon, 0, 10)
             
             # Application info
@@ -75,7 +75,7 @@ class DialogManager:
                 markup="<b>LinuxVitals</b>\n\n"
                        "CPU Monitoring and Control Application for Linux\n\n"
                        "Version 1.0",
-                x=120, y=30)
+                x=145, y=30)
                 
         except Exception as e:
             self.logger.error(f"Error creating about tab: {e}")
@@ -95,7 +95,10 @@ class DialogManager:
                 markup="Main developer: Noel Ejemyr\n\n"
                        "This application is licensed under the <a href='https://www.gnu.org/licenses/gpl-3.0.html'>GNU General Public License v3</a>.\n\n"
                        "This application uses <a href='https://www.gtk.org/'>GTK</a> for its graphical interface.\n\n"
-                       "This application uses <a href='https://github.com/leogx9r/ryzen_smu'>ryzen_smu</a> for controlling Ryzen CPUs.",
+                       "This application uses <a href='https://github.com/amkillam/ryzen_smu'>ryzen_smu</a> for controlling Ryzen CPUs.\n\n"
+                       "Thanks to <a href='https://github.com/FlyGoat/RyzenAdj'>RyzenAdj</a> and "
+                       "<a href='https://github.com/irusanov/ZenStates-Core'>ZenStates-Core</a>:\n"
+                       "the AMD power limit and Curve Optimizer commands are based on their work.",
                 x=10, y=10)
                 
         except Exception as e:

@@ -20,12 +20,14 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, Gdk
 import cairo
+from ui.theme import CachedThemeColors
 
-class CPUGraphArea(Gtk.DrawingArea):
+class CPUGraphArea(CachedThemeColors, Gtk.DrawingArea):
     def __init__(self, cpu_id):
         super().__init__()
         self.cpu_id = cpu_id
         self.usage_history = [0] * 60  # Store 60 seconds of history
+        self._flat = False  # history all one value (first update always draws)
         self.set_draw_func(self.draw)
         
         # Get style context for theme colors
@@ -82,13 +84,17 @@ class CPUGraphArea(Gtk.DrawingArea):
             }
 
     def update(self, usage):
+        was_flat = self._flat
         self.usage_history.pop(0)
         self.usage_history.append(usage)
-        self.queue_draw()
+        self._flat = min(self.usage_history) == max(self.usage_history)
+        # A flat history that stays flat draws the same picture: skip the redraw
+        if not (was_flat and self._flat) or self.theme_changed():
+            self.queue_draw()
 
     def draw(self, area, cr, width, height):
-        # Get theme-appropriate colors
-        colors = self.get_theme_colors()
+        # Theme colors, looked up again only after a theme change
+        colors = self.theme_colors()
         
         # Background
         cr.set_source_rgb(*colors['background'])

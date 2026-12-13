@@ -45,16 +45,30 @@ Then, for each GPU, every metric takes the first source that exists:
 
 import ctypes
 import glob
+import json
 import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
+import threading
 import time
 from typing import Callable, Dict, List, Optional, Tuple
 
-from gi.repository import Gtk
+import gi
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk
 
 from system.memory_management import MemoryGraphArea
+from utils import nvml_offsets
+from utils import cpu_file_search as directory_cache
+
+NVML_OFFSETS_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                   'utils', 'nvml_offsets.py')
+VULKAN_NAMES_SCRIPT = os.path.join(os.path.dirname(NVML_OFFSETS_SCRIPT), 'vulkan_gpu_names.py')
+# GPU names used to have a file of their own; they are in the cache file's 'gpu' section now
+OLD_GPU_NAME_CACHE = os.path.join(os.path.expanduser('~'), '.cache', 'LinuxVitals', 'gpu_names.json')
 
 
 def _read(path: str) -> Optional[str]:
@@ -103,9 +117,18 @@ DRIVER_VENDORS = {
     'tegra': "NVIDIA Tegra", 'host1x': "NVIDIA Tegra",
 }
 
-# Drivers that publish per-engine busy time in DRM fdinfo
+# Drivers known to publish per-engine busy time in DRM fdinfo. Other drivers
+# are used too when their fdinfo turns out to have the standard keys
 FDINFO_DRIVERS = {'amdgpu', 'i915', 'xe', 'panfrost', 'panthor', 'msm', 'v3d',
                   'etnaviv', 'lima', 'asahi', 'powervr', 'nouveau', 'nvidia'}
+
+# Kernel DRM drivers that are not GPU hardware: vgem/vkms are software
+# devices, the rest only drive a firmware framebuffer (no render node anyway)
+SOFTWARE_DRM_DRIVERS = {'vgem', 'vkms', 'simpledrm', 'ofdrm', 'efidrm', 'vesadrm'}
+
+# Software renderers. Mesa's run in user space and have no device, so they
+# can't be found by scanning sysfs; the names are checked as a last guard
+SOFTWARE_RENDERER_NAMES = ('llvmpipe', 'softpipe', 'lavapipe', 'swrast', 'software rasterizer')
 
 _pci_ids_cache: Optional[Dict[Tuple[int, Optional[int]], str]] = None
 
@@ -165,6 +188,84 @@ def _pretty_name(dev: str, driver: str) -> str:
     if vname:
         return vname if driver in ('virtio_gpu',) else f"{vname} ({driver})"
     return f"GPU ({driver or os.path.basename(dev)})"
+
+
+def _gpu_identity(gpu: 'GPUDevice') -> str:
+    """What the GPU is, for the name cache: driver, device path and the PCI
+    ids or devicetree compatible (so a different card gets a new lookup)"""
+    vendor, device = _read(os.path.join(gpu.dev, 'vendor')), _read(os.path.join(gpu.dev, 'device'))
+    compat = (_read(os.path.join(gpu.dev, 'of_node', 'compatible')) or '').replace('\0', ' ').strip()
+    return f"{gpu.dev}|{gpu.driver}|{vendor}:{device}|{compat}"
+
+
+def _node_numbers(node: str) -> Optional[Tuple[int, int]]:
+    """major:minor of a DRM node, e.g. renderD128 -> (226, 128)"""
+    text = _read(f'/sys/class/drm/{node}/dev')
+    try:
+        major, minor = text.split(':')
+        return int(major), int(minor)
+    except (AttributeError, ValueError):
+        return None
+
+
+def _clean_vulkan_name(name: str) -> str:
+    # "AMD Radeon RX 6800 (RADV NAVI21)" -> "AMD Radeon RX 6800"
+    return re.sub(r'\s*\((RADV|LLVM|ACO)\b[^)]*\)\s*$', '', name).strip()
+
+
+def _vulkan_gpu_names(logger) -> List[dict]:
+    """Run utils/vulkan_gpu_names.py in its own process (see there)"""
+    try:
+        res = subprocess.run([os.path.realpath(sys.executable), '-I', VULKAN_NAMES_SCRIPT],
+                             capture_output=True, text=True, timeout=15)
+        return json.loads(res.stdout or '[]')
+    except (OSError, subprocess.SubprocessError, ValueError) as e:
+        logger.info(f"Vulkan GPU name lookup failed: {e}")
+        return []
+
+
+def _apply_vulkan_names(gpus: List['GPUDevice'], logger):
+    """Product names from the Vulkan driver, matched to each GPU by its DRM
+    node numbers. Kept in a cache file, so the lookup runs only when a GPU
+    is new. GPUs named exactly already (NVML, Mali kbase) keep their name."""
+    wanted = [g for g in gpus if g.nodes and g.nvml is None
+              and not os.path.exists(os.path.join(g.dev, 'gpuinfo'))]
+    if not wanted:
+        return
+    gpu_section = directory_cache.read_section('gpu')
+    cache = gpu_section.get('names')
+    if not isinstance(cache, dict):
+        cache = {}
+    if not cache and os.path.exists(OLD_GPU_NAME_CACHE):
+        try:
+            with open(OLD_GPU_NAME_CACHE) as f:
+                cache = {k: v for k, v in json.load(f).items() if isinstance(v, str)}
+        except (OSError, ValueError, AttributeError):
+            cache = {}
+
+    missing = [g for g in wanted if _gpu_identity(g) not in cache]
+    if missing or cache != gpu_section.get('names'):
+        found = _vulkan_gpu_names(logger) if missing else []
+        by_numbers = {}
+        for entry in found:
+            for kind in ('render', 'primary'):
+                if entry.get(kind):
+                    by_numbers[tuple(entry[kind])] = _clean_vulkan_name(entry['name'])
+        for g in missing:
+            # "" remembers that Vulkan has no name for it, so it isn't asked again
+            cache[_gpu_identity(g)] = next(
+                (by_numbers[n] for n in map(_node_numbers, g.nodes) if n in by_numbers), "")
+        try:
+            if directory_cache.write_section('gpu', {**gpu_section, 'names': cache}):
+                if os.path.exists(OLD_GPU_NAME_CACHE):
+                    os.remove(OLD_GPU_NAME_CACHE)
+        except (OSError, ValueError) as e:
+            logger.info(f"Cannot save GPU names to the cache file: {e}")
+
+    for g in wanted:
+        name = cache.get(_gpu_identity(g))
+        if name and not any(n in name.lower() for n in SOFTWARE_RENDERER_NAMES):
+            g.name = name
 
 
 def _driver_of(dev: str) -> str:
@@ -348,6 +449,58 @@ class AmdgpuControl(ClockControl):
         return f"Performance level: {lvl}" if lvl else None
 
 
+def _parse_od_sclk(dev: str) -> Optional[Tuple[int, int, int, int]]:
+    """(current min, current max, allowed low, allowed high) MHz of the GPU
+    clock from amdgpu's OverDrive file, or None. The kernel only fills the
+    file when OverDrive is available (on many GPUs that takes the
+    amdgpu.ppfeaturemask boot option); the "OD_RANGE" section is what it
+    allows."""
+    text = _read(os.path.join(dev, 'pp_od_clk_voltage')) or ''
+    cur = re.search(r'^OD_SCLK:\s*\n\s*0:\s*(\d+)\s*[Mm]hz\s*\n\s*1:\s*(\d+)\s*[Mm]hz', text, re.M)
+    rng = re.search(r'^OD_RANGE:.*?^SCLK:\s*(\d+)\s*[Mm]hz\s+(\d+)\s*[Mm]hz', text, re.M | re.S)
+    if not cur or not rng:
+        return None
+    lo, hi = int(rng.group(1)), int(rng.group(2))
+    return (int(cur.group(1)), int(cur.group(2)), lo, hi) if lo < hi else None
+
+
+class AmdgpuOdControl(ClockControl):
+    """amdgpu OverDrive: maximum GPU clock in MHz steps within the range the
+    kernel reports (Documentation/gpu/amdgpu/thermal.rst, pp_od_clk_voltage:
+    "s 0 <min>" / "s 1 <max>", "c" to commit, "r" to reset; needs the
+    manual performance level). Finer than choosing DPM levels, which on
+    integrated GPUs are often just a minimum and a maximum."""
+
+    description = "Maximum clock"
+
+    def __init__(self, dev: str, low: int, high: int):
+        self.dev = os.path.realpath(dev)
+        self.low, self.high = low, high
+        step = 50 if (high - low) / 50 <= 24 else 100
+        super().__init__([m for m in range(low - low % step + step, high, step) if m > low] + [high])
+
+    def _files(self):
+        return (_q(os.path.join(self.dev, 'power_dpm_force_performance_level')),
+                _q(os.path.join(self.dev, 'pp_od_clk_voltage')))
+
+    def set_commands(self, mhz):
+        self._check(mhz)
+        level, od = self._files()
+        # minimum to the lowest allowed first: the kernel refuses a max below the min
+        return [_write_cmd('manual', level), _write_cmd(f"s 0 {self.low}", od),
+                _write_cmd(f"s 1 {int(mhz)}", od), _write_cmd('c', od)]
+
+    def reset_commands(self):
+        level, od = self._files()
+        return [_write_cmd('r', od), _write_cmd('c', od), _write_cmd('auto', level)]
+
+    def status(self):
+        od = _parse_od_sclk(self.dev)
+        lvl = _read(os.path.join(self.dev, 'power_dpm_force_performance_level'))
+        text = f"Clock range: {od[0]}-{od[1]} MHz (allowed {od[2]}-{od[3]} MHz)" if od else ""
+        return ", ".join(t for t in (text, f"performance level: {lvl}" if lvl else "") if t) or None
+
+
 class IntelControl(ClockControl):
     """i915 (gt_*_freq_mhz) and xe (freq0/*_freq) maximum frequency."""
 
@@ -409,45 +562,334 @@ class NvidiaSmiControl(ClockControl):
 
 
 # ---------------------------------------------------------------------------
+# Clock offsets (a separate option from the clock limit above)
+# ---------------------------------------------------------------------------
+
+class OffsetRange:
+    def __init__(self, key: str, label: str, attribute: str, low: int, high: int, value: int):
+        self.key = key                # 'core' / 'memory'
+        self.label = label
+        self.attribute = attribute    # the nvidia-settings attribute that sets it
+        self.low, self.high = low, high
+        self.value = value            # current offset (MHz)
+
+
+class ClockOffsets:
+    """Core / memory clock offsets of one GPU."""
+
+    lasts = ""            # how long an applied offset lasts, shown in the UI
+    boot_capable = False  # can be part of the Apply on Boot script
+
+    def __init__(self, ranges: List[OffsetRange]):
+        self.ranges = {r.key: r for r in ranges}
+
+    def boot_command(self, values: Dict[str, int]) -> Optional[str]:
+        return None
+
+    def apply(self, values: Dict[str, int], done: Callable[[Optional[str]], None]):
+        """Set {key: MHz}; done(error or None) is called on the main loop."""
+        raise NotImplementedError
+
+
+class NvidiaSettingsOffsets(ClockOffsets):
+    """NVIDIA proprietary driver: offsets through nvidia-settings.
+
+    Works in an X session (NV-CONTROL) with Coolbits bit 8 set, as the user,
+    so no pkexec. Offsets last until the X server stops. Used only when
+    NVML can't set offsets."""
+
+    lasts = "Offsets last until the X session ends."
+
+    def __init__(self, binary: str, target: str, ranges: List[OffsetRange]):
+        super().__init__(ranges)
+        self.binary = binary
+        self.target = target          # e.g. 'gpu:0'
+
+    def apply(self, values, done):
+        args = [self.binary]
+        for key, value in values.items():
+            r = self.ranges[key]
+            if not r.low <= int(value) <= r.high:
+                done(f"{r.label} {value} MHz is outside {r.low}..{r.high} MHz")
+                return
+            args += ['-a', f"[{self.target}]/{r.attribute}={int(value)}"]
+
+        def worker():
+            try:
+                res = subprocess.run(args, capture_output=True, text=True, timeout=20)
+                out = (res.stdout + res.stderr).strip()
+                error = None if res.returncode == 0 and 'ERROR' not in out else (out or f"exit code {res.returncode}")
+            except (OSError, subprocess.SubprocessError) as e:
+                error = str(e)
+            if error is None:
+                for key, value in values.items():
+                    self.ranges[key].value = int(value)
+            GLib.idle_add(lambda: done(error) and False)
+        threading.Thread(target=worker, daemon=True).start()
+
+
+class NvmlOffsets(ClockOffsets):
+    """NVIDIA proprietary driver: offsets through NVML, as root (pkexec).
+    No X server needed, so this works on Wayland and at boot."""
+
+    lasts = "Offsets last until reboot; use Apply on Boot to keep them."
+    boot_capable = True
+
+    def __init__(self, target: str, ranges: List[OffsetRange], privileged_actions, gpu_key: str = ''):
+        super().__init__(ranges)
+        self.target = target          # GPU UUID, or PCI bus id
+        self.gpu_key = gpu_key        # GPUDevice.key, for the saved setting
+        self.privileged_actions = privileged_actions
+
+    def _argv(self, values) -> List[str]:
+        argv = [os.path.realpath(sys.executable), '-I', NVML_OFFSETS_SCRIPT, '--gpu', self.target]
+        for key, value in values.items():
+            argv += [f'--{key}', str(int(value))]
+        return argv
+
+    def boot_command(self, values):
+        return " ".join(_q(a) for a in self._argv(values))
+
+    def apply(self, values, done):
+        for key, value in values.items():
+            r = self.ranges[key]
+            if not r.low <= int(value) <= r.high:
+                done(f"{r.label} {value} MHz is outside {r.low}..{r.high} MHz")
+                return
+        if not self.privileged_actions:
+            done("no privileged action runner")
+            return
+
+        def success():
+            for key, value in values.items():
+                self.ranges[key].value = int(value)
+            done(None)
+
+        def failure(error):
+            done("canceled" if error == 'canceled' else f"nvml_offsets.py failed ({error})")
+
+        boot = {k: r.value for k, r in self.ranges.items()}
+        boot.update({k: int(v) for k, v in values.items()})
+        self.privileged_actions.run_pkexec_command(
+            self._argv(values), success_callback=success, failure_callback=failure,
+            boot_settings={"gpu_offsets": {self.gpu_key: boot}})
+
+
+def _probe_nvml_offsets(gpu: 'GPUDevice', privileged_actions) -> bool:
+    """Offer offsets through NVML if the driver reports a usable range"""
+    if gpu.nvml is None:
+        return False
+    nvml, handle = gpu.nvml
+    try:
+        found = nvml_offsets.read_offsets(nvml.lib, handle)
+    except Exception:
+        return False
+    labels = {'core': "Core clock offset", 'memory': "Memory clock offset"}
+    ranges = [OffsetRange(key, labels[key], '', low, high, cur)
+              for key, (cur, low, high) in found.items() if low < high]
+    if not ranges:
+        return False
+    target = gpu.nvidia_uuid or os.path.basename(gpu.dev)
+    gpu.offsets = NvmlOffsets(target, ranges, privileged_actions, gpu.key)
+    gpu.sources['offsets'] = 'NVML ' + ", ".join(f"{r.key} {r.low}..{r.high} MHz" for r in ranges)
+    return True
+
+
+_NV_ATTR_RE = re.compile(r"Attribute '(\w+)' \([^)]*\[gpu:(\d+)\]\)[^:]*:\s*(.*)$")
+_NV_RANGE_RE = re.compile(r"in the range (-?\d+) - (-?\d+)")
+
+
+def _nvidia_settings_query(binary: str, queries: List[str]) -> Dict[Tuple[str, int], dict]:
+    """Run one nvidia-settings call with several -q; returns
+    {(attribute, gpu index): {'value': str, 'range': (lo, hi) or None, 'writable': bool}}."""
+    args = [binary]
+    for q in queries:
+        args += ['-q', q]
+    try:
+        res = subprocess.run(args, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    result, cur = {}, None
+    for line in res.stdout.splitlines():
+        m = _NV_ATTR_RE.search(line)
+        if m:
+            value = m.group(3).strip()
+            if value.endswith('.'):
+                value = value[:-1]
+            cur = {'value': value, 'range': None, 'writable': True}
+            result[(m.group(1), int(m.group(2)))] = cur
+            continue
+        if cur is None:
+            continue
+        r = _NV_RANGE_RE.search(line)
+        if r:
+            cur['range'] = (int(r.group(1)), int(r.group(2)))
+        elif 'read-only' in line:
+            cur['writable'] = False
+    return result
+
+
+def _coolbits_from_xorg_conf() -> Optional[int]:
+    """Coolbits from the X config files, for the log (None if not set)."""
+    files = ['/etc/X11/xorg.conf'] + sorted(glob.glob('/etc/X11/xorg.conf.d/*.conf')) \
+        + sorted(glob.glob('/usr/share/X11/xorg.conf.d/*.conf'))
+    value = None
+    for path in files:
+        for line in (_read(path) or '').splitlines():
+            m = re.match(r'\s*Option\s+"Coolbits"\s+"(\d+)"', line, re.I)
+            if m:
+                value = int(m.group(1))
+    return value
+
+
+NV_OFFSET_ATTRS = (
+    # key, label, attribute for all performance levels, per-level attribute (older drivers)
+    ('core', "Core clock offset", 'GPUGraphicsClockOffsetAllPerformanceLevels', 'GPUGraphicsClockOffset'),
+    ('memory', "Memory transfer rate offset", 'GPUMemoryTransferRateOffsetAllPerformanceLevels',
+     'GPUMemoryTransferRateOffset'),
+)
+
+
+def _probe_nvidia_settings(gpus: List['GPUDevice'], logger):
+    """Offer core/memory clock offsets for NVIDIA GPUs where nvidia-settings
+    can set them: an X display with NV-CONTROL, Coolbits bit 8 set, and a
+    GPU whose offset range is not empty (the driver reports all of this)."""
+    if not gpus:
+        return
+    binary = shutil.which('nvidia-settings')
+    if not binary or not os.environ.get('DISPLAY'):
+        logger.info("NVIDIA clock offsets unavailable: needs nvidia-settings and an X display")
+        return
+
+    # nvidia-settings numbers GPUs its own way: match them by UUID or PCI bus
+    count = len(gpus) + 2
+    info = _nvidia_settings_query(binary, [f'[gpu:{i}]/{a}' for i in range(count)
+                                           for a in ('GpuUUID', 'PCIBus', 'PCIDevice', 'GPUPerfModes')
+                                           + tuple(x[2] for x in NV_OFFSET_ATTRS)])
+    indices = sorted({i for _, i in info})
+    if not indices:
+        logger.info("NVIDIA clock offsets unavailable: nvidia-settings found no GPU "
+                    "(no NV-CONTROL, e.g. a Wayland session?)")
+        return
+
+    def index_for(gpu):
+        for i in indices:
+            uuid = info.get(('GpuUUID', i), {}).get('value')
+            if uuid and gpu.nvidia_uuid and uuid == gpu.nvidia_uuid:
+                return i
+        m = re.match(r'[0-9a-f]+:([0-9a-f]+):([0-9a-f]+)\.', os.path.basename(gpu.dev))
+        if m:
+            for i in indices:
+                bus = info.get(('PCIBus', i), {}).get('value')
+                dev = info.get(('PCIDevice', i), {}).get('value')
+                if bus and dev and bus.isdigit() and dev.isdigit() \
+                        and int(bus) == int(m.group(1), 16) and int(dev) == int(m.group(2), 16):
+                    return i
+        if len(gpus) == 1 and len(indices) == 1:
+            return indices[0]
+        return None
+
+    coolbits = _coolbits_from_xorg_conf()
+    for gpu in gpus:
+        i = index_for(gpu)
+        if i is None:
+            logger.info(f"{gpu.name}: no matching nvidia-settings GPU")
+            continue
+
+        # Older drivers only have the per-performance-level attributes:
+        # offsets apply to the highest level
+        level = None
+        per_level = {}
+        if any(('%s' % x[2], i) not in info for x in NV_OFFSET_ATTRS):
+            modes = info.get(('GPUPerfModes', i), {}).get('value', '')
+            levels = [int(v) for v in re.findall(r'perf=(\d+)', modes)]
+            if levels:
+                level = max(levels)
+                per_level = _nvidia_settings_query(
+                    binary, [f'[gpu:{i}]/{x[3]}[{level}]' for x in NV_OFFSET_ATTRS])
+
+        ranges = []
+        for key, label, all_attr, level_attr in NV_OFFSET_ATTRS:
+            attr, entry = all_attr, info.get((all_attr, i))
+            if entry is None and level is not None:
+                attr, entry = f'{level_attr}[{level}]', per_level.get((level_attr, i))
+            if not entry or not entry['writable'] or not entry['range']:
+                continue
+            low, high = entry['range']
+            if low >= high:
+                continue  # the GPU doesn't allow offsets
+            try:
+                value = int(entry['value'])
+            except ValueError:
+                value = 0
+            ranges.append(OffsetRange(key, label, attr, low, high, value))
+
+        if ranges:
+            gpu.offsets = NvidiaSettingsOffsets(binary, f'gpu:{i}', ranges)
+            gpu.sources['offsets'] = 'nvidia-settings ' + ", ".join(
+                f"{r.key} {r.low}..{r.high} MHz" for r in ranges)
+        else:
+            hint = (f"Coolbits in xorg.conf is {coolbits}" if coolbits is not None
+                    else "no Coolbits in xorg.conf")
+            logger.info(f"{gpu.name}: nvidia-settings offers no writable clock offsets "
+                        f"({hint}; offsets need bit 8, e.g. Coolbits \"8\" or \"28\")")
+
+
+# ---------------------------------------------------------------------------
 # DRM fdinfo: per-client engine usage, the driver-neutral load source
 # ---------------------------------------------------------------------------
+
+def _drm_client_fds(nodes) -> List[Tuple[str, str]]:
+    """(node, fdinfo path) of every open fd on one of the DRM nodes (e.g.
+    'renderD128'), in processes this user may inspect."""
+    found = []
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        fd_dir = f'/proc/{pid}/fd'
+        try:
+            names = os.listdir(fd_dir)
+        except OSError:
+            continue
+        for fd in names:
+            try:
+                target = os.readlink(f'{fd_dir}/{fd}')
+            except OSError:
+                continue
+            if target.startswith('/dev/dri/') and target[9:] in nodes:
+                found.append((target[9:], f'/proc/{pid}/fdinfo/{fd}'))
+    return found
+
+
+def _fdinfo_reports_usage(paths: List[str]) -> bool:
+    """True if a client's fdinfo has the standard GPU usage keys
+    (Documentation/gpu/drm-usage-stats.rst), whatever the driver is."""
+    for path in paths[:20]:
+        for line in (_read(path) or '').splitlines():
+            if line.startswith(('drm-engine-', 'drm-cycles-')):
+                return True
+    return False
+
 
 class DrmFdinfoSampler:
     """Measures GPU load from /proc/<pid>/fdinfo of DRM file descriptors.
 
     Only processes this user may inspect are counted (all of them as root).
-    The fd list is rescanned every RESCAN_EVERY samples; in between only
-    the fdinfo of known DRM fds is read, which is cheap."""
+    The fd list (every fd of every process) is rescanned every RESCAN_SECONDS;
+    in between only the fdinfo of known DRM fds is read, which is cheap."""
 
-    RESCAN_EVERY = 5
+    RESCAN_SECONDS = 5.0
 
     def __init__(self, nodes: Dict[str, 'GPUDevice']):
         self.nodes = nodes            # 'renderD128' / 'card1' -> GPU
         self.fds: List[Tuple[str, 'GPUDevice']] = []
         self.prev: Dict[Tuple[int, str], Dict[Tuple[str, str], int]] = {}
         self.prev_time: Optional[int] = None
-        self.tick = 0
+        self.last_rescan: Optional[float] = None
 
     def _rescan(self):
-        fds = []
-        for pid in os.listdir('/proc'):
-            if not pid.isdigit():
-                continue
-            fd_dir = f'/proc/{pid}/fd'
-            try:
-                names = os.listdir(fd_dir)
-            except OSError:
-                continue
-            for fd in names:
-                try:
-                    target = os.readlink(f'{fd_dir}/{fd}')
-                except OSError:
-                    continue
-                if target.startswith('/dev/dri/'):
-                    gpu = self.nodes.get(target[9:])
-                    if gpu:
-                        fds.append((f'/proc/{pid}/fdinfo/{fd}', gpu))
-        self.fds = fds
+        self.fds = [(path, self.nodes[node])
+                    for node, path in _drm_client_fds(set(self.nodes))]
 
     @staticmethod
     def parse(text: str) -> Tuple[Optional[str], Dict[Tuple[str, str], int]]:
@@ -470,9 +912,11 @@ class DrmFdinfoSampler:
         return client, vals
 
     def sample(self) -> Dict['GPUDevice', float]:
-        if self.tick % self.RESCAN_EVERY == 0:
+        # Time based, so a short update interval doesn't rescan more often
+        mono = time.monotonic()
+        if self.last_rescan is None or mono - self.last_rescan >= self.RESCAN_SECONDS:
             self._rescan()
-        self.tick += 1
+            self.last_rescan = mono
 
         now = time.monotonic_ns()
         cur: Dict[Tuple[int, str], Dict[Tuple[str, str], int]] = {}
@@ -546,6 +990,9 @@ class GPUDevice:
         self.policy_src: Optional[Callable[[], Optional[str]]] = None
         self.uses_fdinfo = False
         self.control: Optional[ClockControl] = None
+        self.offsets: Optional['ClockOffsets'] = None    # clock offset control, if any
+        self.nvidia_uuid: Optional[str] = None
+        self.nvml = None                                 # (NVML, device handle)
         self.sources: Dict[str, str] = {}                # metric -> source, for the log
 
         self.load: Optional[float] = None                # percent
@@ -556,6 +1003,7 @@ class GPUDevice:
         self._tick = 0
 
         # GUI widgets (set by MonitorTabManager / main window)
+        self.offset_scales: Dict[str, Gtk.Scale] = {}
         self.graph = None
         self.header_label = None
         self.value_label = None
@@ -694,7 +1142,13 @@ def _probe_amdgpu(gpu: GPUDevice):
             return next((mhz for _, mhz, cur in _parse_sclk(dev) if cur), None)
         gpu.offer('clock', 'pp_dpm_sclk', amd_clock)
         gpu.max_clock_mhz = max(mhz for _, mhz, _ in sclk)
-        if os.path.exists(os.path.join(dev, 'power_dpm_force_performance_level')):
+    if os.path.exists(os.path.join(dev, 'power_dpm_force_performance_level')):
+        # OverDrive (any MHz in the kernel's range) when the kernel offers
+        # it, else the DPM levels
+        od = _parse_od_sclk(dev)
+        if od:
+            gpu.offer_control('amdgpu OverDrive', AmdgpuOdControl(dev, od[2], od[3]))
+        if sclk:
             gpu.offer_control('amdgpu DPM', AmdgpuControl(dev, [(i, m) for i, m, _ in sclk]))
     used = os.path.join(dev, 'mem_info_vram_used')
     total = os.path.join(dev, 'mem_info_vram_total')
@@ -775,6 +1229,8 @@ def _probe_nvml(gpu: GPUDevice, nvml: Optional[NVML]):
     if h is None:
         return
     gpu.name = nvml.name(h) or gpu.name
+    gpu.nvidia_uuid = nvml.uuid(h)
+    gpu.nvml = (nvml, h)
     gpu.offer('load', 'NVML', lambda: nvml.load(h))
     gpu.offer('clock', 'NVML', lambda: nvml.clock(h))
     gpu.offer('temp', 'NVML', lambda: nvml.temp(h))
@@ -843,6 +1299,8 @@ class GPUManager:
             nodes = [os.path.basename(n) for n in glob.glob(os.path.join(dev_link, 'drm', '*'))]
             if not any(n.startswith('renderD') for n in nodes):
                 continue  # display controller only
+            if _driver_of(os.path.realpath(dev_link)) in SOFTWARE_DRM_DRIVERS:
+                continue  # software device, not a GPU
             gpu = get(dev_link)
             gpu.nodes = nodes
             cards[gpu.dev] = card
@@ -872,6 +1330,12 @@ class GPUManager:
             nvml = NVML(self.logger)
 
         named_sensors = _named_gpu_sensors()
+
+        # Which DRM nodes have clients reporting GPU usage in their fdinfo
+        node_paths: Dict[str, List[str]] = {}
+        for node, path in _drm_client_fds({n for g in found.values() for n in g.nodes}):
+            node_paths.setdefault(node, []).append(path)
+
         gpus = []
         for dev, gpu in found.items():
             # Order inside each metric = preference
@@ -885,19 +1349,38 @@ class GPUManager:
             _probe_devfreq(gpu)
             _probe_sky1_clock(gpu)
             _probe_hwmon(gpu)
-            if gpu.nodes and gpu.load_src is None and gpu.driver in FDINFO_DRIVERS:
+            if gpu.nodes and gpu.load_src is None and (
+                    gpu.driver in FDINFO_DRIVERS
+                    or _fdinfo_reports_usage([p for n in gpu.nodes for p in node_paths.get(n, [])])):
                 gpu.uses_fdinfo = True
                 gpu.sources['load'] = 'DRM fdinfo'
             gpus.append(gpu)
 
-        # A sensor named "gpu" belongs to the integrated GPU, if it is the only one
+        gpus = self._merge_split_platform_gpu(gpus)
+        _apply_vulkan_names(gpus, self.logger)
+
+        # Sensors named "gpu" belong to the integrated GPU, if it is the only
+        # one; with several (one per GPU cluster), report the hottest
         platform = [g for g in gpus if g.temp_src is None and '/pci' not in g.dev]
         if len(platform) == 1 and named_sensors:
-            source, path = named_sensors[0]
-            platform[0].offer('temp', source, lambda p=path: _milli(_read_int(p)))
+            paths = [path for _, path in named_sensors]
+            source = named_sensors[0][0] + (f" (+{len(paths) - 1} more)" if len(paths) > 1 else "")
 
-        # Hide devices we can say nothing about (e.g. a virtual GPU)
-        gpus = [g for g in gpus if g.has_data]
+            def hottest(paths=paths):
+                temps = [t for t in (_read_int(p) for p in paths) if t is not None]
+                return _milli(max(temps)) if temps else None
+            platform[0].offer('temp', source, hottest)
+
+        # Hide devices we can say nothing about (e.g. a virtual GPU) and,
+        # as a last guard, anything named like a software renderer
+        gpus = [g for g in gpus if g.has_data
+                and not any(n in g.name.lower() for n in SOFTWARE_RENDERER_NAMES)]
+
+        # Clock offsets: NVML (works without X, e.g. on Wayland), else
+        # nvidia-settings (X11 with Coolbits)
+        nvidia = [g for g in gpus if g.driver == 'nvidia']
+        _probe_nvidia_settings(
+            [g for g in nvidia if not _probe_nvml_offsets(g, self.privileged_actions)], self.logger)
 
         # Tell same-named GPUs apart
         names: Dict[str, int] = {}
@@ -913,6 +1396,28 @@ class GPUManager:
         if node_map:
             self.fdinfo = DrmFdinfoSampler(node_map)
         return gpus
+
+    def _merge_split_platform_gpu(self, gpus: List[GPUDevice]) -> List[GPUDevice]:
+        """Join a GPU whose render node sits on another device.
+
+        On some SoCs (e.g. Qualcomm msm) the DRM device with the render node
+        is the display controller, while the GPU (with its clock and devfreq)
+        is a separate device; sysfs has no link between them. If there is
+        exactly one platform GPU without a render node and load source, and
+        exactly one render node whose device has nothing but fdinfo load,
+        they are the same GPU: the render node's load goes to the GPU.
+        """
+        render_only = [g for g in gpus if g.nodes and g.uses_fdinfo and not any(
+            (g.load_src, g.clock_src, g.temp_src, g.mem_src, g.control))]
+        nodeless = [g for g in gpus if not g.nodes and g.load_src is None
+                    and '/pci' not in g.dev]
+        if len(render_only) != 1 or len(nodeless) != 1:
+            return gpus
+        src, gpu = render_only[0], nodeless[0]
+        gpu.nodes = src.nodes
+        gpu.uses_fdinfo = True
+        gpu.sources['load'] = f"DRM fdinfo ({os.path.basename(src.dev)})"
+        return [g for g in gpus if g is not src]
 
     # ---- monitoring ----
 
@@ -975,6 +1480,80 @@ class GPUManager:
     def controllable_gpus(self) -> List[GPUDevice]:
         return [g for g in self.gpus if g.control]
 
+    def offset_gpus(self) -> List[GPUDevice]:
+        """GPUs with clock offsets (a separate option from the clock limit)"""
+        return [g for g in self.gpus if g.offsets]
+
+    def apply_gpu_offsets(self, gpu: GPUDevice, values: Dict[str, int], done: Callable[[Optional[str]], None]):
+        def finished(error):
+            if error:
+                self.logger.error(f"{gpu.name}: setting clock offsets {values} failed: {error}")
+            else:
+                self.logger.info(f"{gpu.name}: clock offsets set to {values}")
+                if gpu.offsets.boot_capable and self.settings_applier:
+                    current = {k: r.value for k, r in gpu.offsets.ranges.items()}
+                    self.settings_applier.set_gpu_offset_setting(gpu.key, current)
+            done(error)
+        gpu.offsets.apply(values, finished)
+
+    def _saved_gpu(self, key: str) -> Optional[GPUDevice]:
+        if key == self.LEGACY_KEY:
+            return next((g for g in self.controllable_gpus()
+                         if isinstance(g.control, SkyPerfLevelControl)), None)
+        return next((g for g in self.gpus if g.key == key), None)
+
+    def gpu_identity_items(self, keys) -> List[Tuple[str, str]]:
+        """(path, kind) of files identifying the GPUs with these keys (PCI ids
+        or devicetree compatible), for the Apply on Boot hardware check"""
+        items = []
+        for key in sorted(keys):
+            gpu = self._saved_gpu(key)
+            if gpu is None:
+                continue
+            for name, kind in (('vendor', 'raw'), ('device', 'raw'), ('of_node/compatible', 'nul')):
+                path = os.path.join(gpu.dev, name)
+                if os.path.exists(path):
+                    items.append((path, kind))
+        return items
+
+    def invalid_saved_clocks(self, clocks: Dict[str, int]) -> List[Tuple[str, str]]:
+        """(key, reason) of saved GPU clocks that can't be applied now"""
+        invalid = []
+        for key, mhz in clocks.items():
+            gpu = self._saved_gpu(key)
+            if gpu is None or not gpu.control:
+                invalid.append((key, f"GPU clock {mhz} MHz (that GPU has no clock control now)"))
+            elif int(mhz) not in gpu.control.levels:
+                invalid.append((key, f"GPU clock {mhz} MHz for {gpu.name} (not an offered level now)"))
+        return invalid
+
+    def invalid_saved_offsets(self, offsets: Dict[str, Dict[str, int]]) -> List[Tuple[str, str]]:
+        """(key, reason) of saved GPU clock offsets that can't be applied now"""
+        invalid = []
+        for key, values in offsets.items():
+            gpu = self._saved_gpu(key)
+            text = ", ".join(f"{k} {v:+d} MHz" for k, v in values.items())
+            if gpu is None or not gpu.offsets or not gpu.offsets.boot_capable:
+                invalid.append((key, f"GPU clock offsets {text} (that GPU has no NVML offsets now)"))
+            elif any(k not in gpu.offsets.ranges or not gpu.offsets.ranges[k].low <= v <= gpu.offsets.ranges[k].high
+                     for k, v in values.items()):
+                invalid.append((key, f"GPU clock offsets {text} for {gpu.name} (outside the allowed range now)"))
+        return invalid
+
+    def boot_offset_commands(self, offsets: Dict[str, Dict[str, int]]) -> List[str]:
+        """Commands for the Apply on Boot script, from {gpu key: {'core'/'memory': MHz}}"""
+        commands = []
+        by_key = {g.key: g for g in self.offset_gpus()}
+        for key, values in offsets.items():
+            gpu = by_key.get(key)
+            if not gpu or not gpu.offsets.boot_capable:
+                self.logger.error(f"Not applying GPU clock offsets on boot: no NVML GPU {key!r}")
+                continue
+            values = {k: v for k, v in values.items() if k in gpu.offsets.ranges}
+            if values:
+                commands.append(gpu.offsets.boot_command(values))
+        return commands
+
     def clock_dropdown_values(self, gpu: GPUDevice) -> List[str]:
         values = ["Select GPU Clock"]
         if gpu.control.can_reset:
@@ -1033,7 +1612,8 @@ class GPUManager:
 
         self.logger.info(f"{gpu.name}: setting GPU clock to {what}")
         self.privileged_actions.run_pkexec_command(
-            " && ".join(commands), success_callback=on_success, failure_callback=on_failure)
+            " && ".join(commands), success_callback=on_success, failure_callback=on_failure,
+            boot_settings={"gpu_clocks": {gpu.key: mhz}})
 
     LEGACY_KEY = 'legacy'  # the single "gpu_clock" setting of earlier versions (Sky1)
 

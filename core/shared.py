@@ -58,8 +58,17 @@ class GlobalState:
         # Maximum TDP value
         self.max_tdp_value = None
 
+        # Cached result of is_ryzen_smu_installed()
+        self._ryzen_smu_installed = None
+
     def is_ryzen_smu_installed(self):
-        # Check if the ryzen_smu module is installed using DKMS
+        # Check if the ryzen_smu module is installed using DKMS. Running dkms
+        # is slow, so the answer is kept for the rest of the session
+        if self._ryzen_smu_installed is None:
+            self._ryzen_smu_installed = self._check_ryzen_smu_installed()
+        return self._ryzen_smu_installed
+
+    def _check_ryzen_smu_installed(self):
         try:
             result = subprocess.run(["dkms", "status", "ryzen_smu"], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             return "installed" in result.stdout.decode()

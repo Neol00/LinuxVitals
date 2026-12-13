@@ -19,6 +19,7 @@
 import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gtk, GLib
+from ui import theme
 
 class SettingsWindow:
     def __init__(self, config_manager, logger, global_state, gui_components, widget_factory, settings_applier, cpu_manager, scale_manager, process_manager, main_app):
@@ -211,7 +212,10 @@ class SettingsWindow:
             else:
                 info_text = ("Enabling this option will apply the settings you have specifically\n"
                            "changed on boot with a systemd service and a complimentary script.\n"
+                           "Settings you apply later are added to it automatically.\n"
                            "Disabling this option will disable and delete the files.\n\n"
+                           "If the hardware or firmware changes, the script skips applying\n"
+                           "until LinuxVitals has checked the saved settings again.\n\n"
                            "Note: You must first apply settings before this option becomes available.")
             
             info_label = self.widget_factory.create_label(
@@ -284,21 +288,12 @@ class SettingsWindow:
     def on_interval_changed(self, spinbutton):
         # Update the interval value when the spinbutton value changes
         new_interval = round(spinbutton.get_value(), 1)
+        # Both save the interval to the config
         self.cpu_manager.set_update_interval(new_interval)
         self.process_manager.set_update_interval(new_interval)
-        
-        # Save the new interval to config
-        self.config_manager.set_setting('Settings', 'update_interval', str(new_interval))
-        
-        # Restart memory and disk tasks with new interval
-        if hasattr(self.main_app, 'task_scheduler') and hasattr(self.main_app, 'memory_manager'):
-            # Cancel existing tasks
-            self.main_app.task_scheduler.cancel_task("memory")
-            self.main_app.task_scheduler.cancel_task("disk")
-            
-            # Reschedule with new interval
-            self.main_app.schedule_memory_tasks()
-            self.main_app.schedule_disk_tasks()
+
+        # Restart the current tab's tasks with the new interval
+        self.main_app.restart_current_tab_tasks()
 
     def get_current_theme_preference(self):
         # Get the current theme preference from config
@@ -316,8 +311,7 @@ class SettingsWindow:
             is_dark = checkbutton.get_active()
             
             # Set the theme preference on default settings
-            settings = Gtk.Settings.get_default()
-            settings.set_property("gtk-application-prefer-dark-theme", is_dark)
+            theme.set_dark(Gtk.Settings.get_default(), is_dark)
             
             # Save the preference to config (use same key as main application)
             self.config_manager.set_setting('UI', 'prefer_dark_theme', str(is_dark).lower())
@@ -368,7 +362,7 @@ class SettingsWindow:
         try:
             # Get the current GTK theme state (which main app has already set)
             settings = Gtk.Settings.get_default()
-            current_gtk_dark = settings.get_property("gtk-application-prefer-dark-theme")
+            current_gtk_dark = theme.is_dark(settings)
             
             # Update the checkbutton to match the current GTK theme state
             self.dark_mode_checkbutton.set_active(current_gtk_dark)

@@ -17,13 +17,15 @@
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 import os
+import pwd
 import re
 import signal
 import subprocess
 import time
 import gi
 from typing import Optional, Dict, List, Tuple, Any
-from gi.repository import Gtk, GLib, GObject
+from gi.repository import Gtk, GLib, GObject, Gio
+from utils.app_icons import AppIconResolver
 
 # Try to import psutil, but provide fallback if not available
 try:
@@ -35,7 +37,7 @@ except ImportError:
 class ProcessInfo:
     """Class to represent process information"""
     def __init__(self, pid, name, ppid=None, cpu_percent=0.0, memory_percent=0.0, 
-                 memory_mb=0.0, status="", user="", cmdline=""):
+                 memory_mb=0.0, status="", user="", cmdline="", icon=None):
         self.pid = pid
         self.name = name
         self.ppid = ppid
@@ -45,7 +47,26 @@ class ProcessInfo:
         self.status = status
         self.user = user
         self.cmdline = cmdline
+        self.icon = icon        # Gio.Icon, or None
         self.children = []  # List of child processes
+
+def _read_small(path, size=4096):
+    """Read a small /proc file with plain system calls: Python's buffered
+    open() costs more than the read itself for files this small, and the
+    process scan reads about a thousand of them per update"""
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        return os.read(fd, size)
+    finally:
+        os.close(fd)
+
+
+def _size_text(size_bytes):
+    for unit, factor in (('GB', 1024 ** 3), ('MB', 1024 ** 2), ('KB', 1024)):
+        if size_bytes >= factor:
+            return f"{size_bytes / factor:.1f} {unit}"
+    return f"{size_bytes} B"
+
 
 class ProcessManagerConfig:
     DEFAULT_UPDATE_INTERVAL = 2.0
@@ -55,6 +76,7 @@ class ProcessManagerConfig:
     BYTES_TO_MB = 1024 * 1024
 
 class ProcessManager:
+    ICON_COLUMN = 7   # tree store column of the process icon
     def __init__(self, logger, config_manager=None, privileged_actions=None, widget_factory=None):
         self.logger = logger
         self.config_manager = config_manager
@@ -67,7 +89,9 @@ class ProcessManager:
         self.process_tree_view = None
         self.process_store = None
         self.process_selection = None
-        
+        self._row_cache = {}  # PID -> values last written to its row
+        self._icon_resolver = None  # AppIconResolver, made with the tree view
+
         # Context menu and selection tracking
         self.context_menu = None
         self.selected_pid = None
@@ -79,222 +103,291 @@ class ProcessManager:
         else:
             self.update_interval = ProcessManagerConfig.DEFAULT_UPDATE_INTERVAL
         
-        # CPU calculation tracking
-        self.prev_proc_times = {}  # Store previous CPU times for processes  
-        self.prev_total_time = 0   # Store previous total CPU time
-        self.last_cpu_update = 0   # Timestamp of last CPU calculation
-        self.cpu_cores = self._get_cpu_core_count()
-        self.clock_ticks_per_second = os.sysconf(os.sysconf_names['SC_CLK_TCK']) if 'SC_CLK_TCK' in os.sysconf_names else 100
-        self.psutil_procs = {}     # Cache psutil process objects for CPU tracking
+        # Process scanning state (see scan_processes_proc)
+        self.prev_proc_times = {}  # PID -> (start time, CPU ticks, {thread: ns}, time read)
+        self.last_cpu_update = 0   # time.monotonic() of the last scan
+        self._static_info = {}     # PID -> (start time, comm, name, cmdline, user)
+        self._user_names = {}      # UID -> user name
+        self.clock_ticks_per_second = os.sysconf('SC_CLK_TCK')
+        self.page_size = os.sysconf('SC_PAGE_SIZE')
+        self.total_memory_bytes = self._read_total_memory_bytes()
 
     def initialize_cpu_tracking(self):
-        """Initialize CPU tracking by doing a first measurement"""
+        """Take a first CPU time sample, so the first update shows real values"""
         try:
-            if PSUTIL_AVAILABLE:
-                # Initialize psutil CPU tracking
-                for proc in psutil.process_iter():
-                    try:
-                        proc.cpu_percent(interval=None)  # Initialize measurement
-                    except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                        continue
-            
-            # Initialize /proc-based tracking
-            # Don't set prev_total_time yet - let the first calculation do that
-            # Reset tracking variables to ensure clean start
-            self.prev_total_time = 0
-            self.last_cpu_update = 0
-            self.prev_proc_times.clear()
-            
+            self.scan_processes()
             self.logger.info("CPU tracking initialized")
-            
         except Exception as e:
             self.logger.error(f"Error initializing CPU tracking: {e}")
 
     def scan_processes(self) -> Dict[int, ProcessInfo]:
         """Scan all running processes and return process information"""
         try:
-            self.logger.info(f"Scanning processes - psutil available: {PSUTIL_AVAILABLE}")
-            if PSUTIL_AVAILABLE:
-                processes = self.scan_processes_psutil()
-            else:
-                processes = self.scan_processes_proc()
-            self.logger.info(f"Scanned {len(processes)} processes")
-            return processes
+            return self.scan_processes_proc()
         except Exception as e:
             self.logger.error(f"Error scanning processes: {e}", exc_info=True)
             return {}
 
-    def scan_processes_psutil(self) -> Dict[int, ProcessInfo]:
-        """Scan processes using psutil library"""
+    def scan_processes_proc(self) -> Dict[int, ProcessInfo]:
+        """Scan processes with one read of /proc/<pid>/stat per process.
+
+        That one file has everything that changes from update to update:
+        name, state, parent, CPU time and resident memory. The command line
+        and user don't change while a process runs, so they're read once per
+        process (again only after an exec changes its name). This is about
+        ten times cheaper than asking psutil for the same fields.
+
+        CPU usage comes from the scheduler's exact run time (see
+        _cpu_seconds), not only from the 10 ms ticks in that file.
+        """
+        now = time.monotonic()
+        ticks_per_sec = self.clock_ticks_per_second
+        cpu_count = self._online_cpu_count()   # 100 % = every CPU thread busy
+        prev_times = self.prev_proc_times
+        prev_static = self._static_info
+        icons = self._app_icons()
+        cpu_times = {}
+        static_info = {}
         processes = {}
-        current_procs = {}
-        
-        for proc in psutil.process_iter(['pid', 'ppid', 'name', 'username', 'status', 'cmdline']):
-            try:
-                pinfo = proc.info
-                pid = pinfo['pid']
-                current_procs[pid] = proc
-                
-                # Get CPU and memory usage
-                try:
-                    # Use cached process object if available for better CPU tracking
-                    if pid in self.psutil_procs:
-                        cached_proc = self.psutil_procs[pid]
-                        try:
-                            cpu_percent = cached_proc.cpu_percent(interval=None)
-                        except (psutil.NoSuchProcess, psutil.AccessDenied):
-                            # Process changed, use new one
-                            cpu_percent = proc.cpu_percent(interval=None)
-                    else:
-                        # New process, initialize CPU tracking
-                        cpu_percent = proc.cpu_percent(interval=None)
-                    
-                    memory_info = proc.memory_info()
-                    memory_mb = memory_info.rss / ProcessManagerConfig.BYTES_TO_MB
-                    memory_percent = proc.memory_percent()
-                except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
-                    cpu_percent = 0.0
-                    memory_mb = 0.0
-                    memory_percent = 0.0
-                
-                # Create ProcessInfo object
-                cmdline_list = pinfo.get('cmdline', [])
-                if cmdline_list and isinstance(cmdline_list, list):
-                    cmdline = ' '.join(cmdline_list)
-                else:
-                    cmdline = pinfo.get('name', '')
-                
-                # Format status for better readability
-                raw_status = pinfo.get('status', '')
-                formatted_status = self._format_process_status(raw_status)
-                
-                process_info = ProcessInfo(
-                    pid=pid,
-                    name=pinfo.get('name', 'Unknown'),
-                    ppid=pinfo.get('ppid'),
-                    cpu_percent=cpu_percent,
-                    memory_percent=memory_percent,
-                    memory_mb=memory_mb,
-                    status=formatted_status,
-                    user=pinfo.get('username', ''),
-                    cmdline=cmdline
-                )
-                
-                processes[pid] = process_info
-                
-            except (psutil.NoSuchProcess, psutil.AccessDenied, psutil.ZombieProcess):
+
+        for entry in os.listdir('/proc'):
+            if not entry.isdigit():
                 continue
-        
-        # Update cached process objects for better CPU tracking
-        self.psutil_procs = current_procs
-        
+            pid = int(entry)
+            try:
+                data = _read_small(f'/proc/{entry}/stat')
+                # The name is in parentheses and may itself contain spaces or ')'
+                lp, rp = data.find(b'('), data.rfind(b')')
+                comm = data[lp + 1:rp].decode(errors='replace')
+                fields = data[rp + 2:].split()
+                state = fields[0].decode()
+                ppid = int(fields[1])
+                ticks = int(fields[11]) + int(fields[12])    # utime + stime
+                num_threads = int(fields[17])
+                start_time = int(fields[19])
+                rss_pages = int(fields[21])
+            except (OSError, IndexError, ValueError):
+                continue   # exited meanwhile, or unreadable
+
+            # Static info, keyed by start time so a reused PID is noticed
+            # (the icon is looked up again after an icon theme change)
+            info = prev_static.get(pid)
+            if info is None or info[0] != start_time or info[1] != comm:
+                name, cmdline, user, args = self._read_static_process_info(pid, comm)
+                info = (start_time, comm, name, cmdline, user, args, None, -1)
+            if icons and info[7] != icons.generation:
+                try:
+                    key = icons.icon_key(pid, comm, info[2], info[5], ppid)
+                except Exception as e:
+                    self.logger.debug(f"No icon for process {pid}: {e}")
+                    key = None
+                # until the package database is read, look again next time
+                info = info[:6] + (icons.icon(key), icons.generation if icons.ready else -1)
+            static_info[pid] = info
+
+            # CPU % of the whole CPU (all its threads) since this process was last read
+            threads = self._thread_run_times(entry, num_threads)
+            read_at = time.monotonic()
+            cpu_percent = 0.0
+            prev = prev_times.get(pid)
+            if prev is not None and prev[0] == start_time and read_at > prev[3]:
+                cpu_percent = self._cpu_seconds(ticks - prev[1], threads, prev[2],
+                                                ticks_per_sec) / (read_at - prev[3]) / cpu_count * 100.0
+            cpu_times[pid] = (start_time, ticks, threads, read_at)
+
+            rss_bytes = rss_pages * self.page_size
+            processes[pid] = ProcessInfo(
+                pid=pid,
+                name=info[2],
+                ppid=ppid,
+                cpu_percent=round(cpu_percent, 2),
+                memory_percent=rss_bytes / self.total_memory_bytes * 100.0,
+                memory_mb=rss_bytes / ProcessManagerConfig.BYTES_TO_MB,
+                status=self._format_process_status(state),
+                user=info[4],
+                cmdline=info[3],
+                icon=info[6],
+            )
+
+        self.prev_proc_times = cpu_times
+        self._static_info = static_info
+        self.last_cpu_update = now
+        self._add_kernel_memory(processes, icons)
         return processes
 
-    def scan_processes_proc(self) -> Dict[int, ProcessInfo]:
-        """Scan processes using /proc filesystem (fallback when psutil unavailable)"""
-        processes = {}
-        
+    @staticmethod
+    def _online_cpu_count():
+        """CPU threads online now (they can be switched off and on), e.g. "0-11" -> 12"""
         try:
-            # Get total memory for percentage calculations
-            try:
-                with open('/proc/meminfo', 'r') as f:
-                    for line in f:
-                        if line.startswith('MemTotal:'):
-                            total_memory_kb = int(line.split()[1])
-                            break
-                    else:
-                        total_memory_kb = 1024 * 1024  # 1GB fallback
-            except:
-                total_memory_kb = 1024 * 1024  # 1GB fallback
-            
-            # Scan /proc for process directories
-            for entry in os.listdir('/proc'):
-                if not entry.isdigit():
-                    continue
-                
-                pid = int(entry)
-                proc_dir = f'/proc/{pid}'
-                
+            count = 0
+            for part in _read_small('/sys/devices/system/cpu/online', 256).decode().strip().split(','):
+                low, _, high = part.partition('-')
+                count += int(high or low) - int(low) + 1
+            return max(1, count)
+        except (OSError, ValueError):
+            return os.cpu_count() or 1
+
+    @staticmethod
+    def _thread_run_times(entry, num_threads):
+        """{thread id: nanoseconds run} of a process, from the scheduler
+        (schedstat: exact, unlike the 10 ms ticks of /proc/<pid>/stat;
+        readable by any user). One file for a single-threaded process,
+        one per thread otherwise. None if the kernel doesn't provide it."""
+        try:
+            if num_threads <= 1:
+                return {entry: int(_read_small(f'/proc/{entry}/schedstat', 256).split()[0])}
+            threads = {}
+            for tid in os.listdir(f'/proc/{entry}/task'):
                 try:
-                    # Read process status
-                    status_file = f'{proc_dir}/status'
-                    stat_file = f'{proc_dir}/stat'
-                    cmdline_file = f'{proc_dir}/cmdline'
-                    
-                    if not os.path.exists(status_file):
-                        continue
-                    
-                    # Parse status file
-                    name = "Unknown"
-                    ppid = None
-                    memory_kb = 0
-                    status = ""
-                    
-                    with open(status_file, 'r') as f:
-                        for line in f:
-                            if line.startswith('Name:'):
-                                name = line.split()[1]
-                            elif line.startswith('PPid:'):
-                                ppid = int(line.split()[1])
-                            elif line.startswith('VmRSS:'):
-                                memory_kb = int(line.split()[1])
-                            elif line.startswith('State:'):
-                                raw_status = line.split()[1]
-                                status = self._format_process_status(raw_status)
-                    
-                    # Calculate memory percentage and MB
-                    memory_mb = memory_kb / 1024.0
-                    memory_percent = (memory_kb / total_memory_kb) * 100.0 if total_memory_kb > 0 else 0.0
-                    
-                    
-                    # Get command line
-                    cmdline = ""
-                    try:
-                        with open(cmdline_file, 'r') as f:
-                            cmdline = f.read().replace('\x00', ' ').strip()
-                    except:
-                        cmdline = name
-                    
-                    if not cmdline:
-                        cmdline = name
-                    
-                    # Get user (simplified)
-                    try:
-                        stat_info = os.stat(proc_dir)
-                        import pwd
-                        user = pwd.getpwuid(stat_info.st_uid).pw_name
-                    except:
-                        user = "unknown"
-                    
-                    # CPU percentage will be calculated later in batch
-                    cpu_percent = 0.0
-                    
-                    process_info = ProcessInfo(
-                        pid=pid,
-                        name=name,
-                        ppid=ppid,
-                        cpu_percent=cpu_percent,
-                        memory_percent=memory_percent,
-                        memory_mb=memory_mb,
-                        status=status,
-                        user=user,
-                        cmdline=cmdline
-                    )
-                    
-                    processes[pid] = process_info
-                    
-                except (IOError, OSError, ValueError):
-                    # Process may have disappeared or we don't have permission
-                    continue
-                    
-        except Exception as e:
-            self.logger.error(f"Error scanning /proc: {e}")
-        
-        # Calculate CPU percentages for all processes
-        self.logger.info(f"Starting CPU calculation for {len(processes)} processes")
-        self._calculate_all_cpu_percentages(processes)
-        
-        return processes
+                    threads[tid] = int(_read_small(f'/proc/{entry}/task/{tid}/schedstat', 256).split()[0])
+                except (OSError, IndexError, ValueError):
+                    pass   # the thread ended meanwhile
+            return threads
+        except (OSError, IndexError, ValueError):
+            return None
+
+    @staticmethod
+    def _cpu_seconds(tick_delta, threads, prev_threads, ticks_per_sec):
+        """CPU time a process used since the last scan.
+
+        The exact run time of the threads it has now: what each ran since
+        the last scan (all of it, for a thread started since). A thread
+        that ended in between takes its run time with it; the tick count
+        still includes it, so when the ticks show clearly more (over two
+        ticks), they're used instead."""
+        tick_seconds = max(0, tick_delta) / ticks_per_sec
+        if threads is None or prev_threads is None:
+            return tick_seconds
+        run_ns = sum(max(0, ns - prev_threads.get(tid, 0)) for tid, ns in threads.items())
+        run_seconds = run_ns / 1e9
+        if tick_seconds - run_seconds > 2 / ticks_per_sec:
+            return tick_seconds
+        return run_seconds
+
+    # Kernel memory: kernel threads have no memory of their own (their
+    # /proc/<pid>/stat shows 0), the kernel's memory belongs to it as a whole.
+    # /proc/meminfo has it, readable by any user (the same as free and top).
+    KERNEL_PID = 2   # kthreadd, the parent of all kernel threads
+    KERNEL_MEMINFO_FIELDS = ('Slab', 'KernelStack', 'PageTables', 'SecPageTables',
+                             'VmallocUsed', 'Percpu')
+    PSEUDO_PID_BASE = -1000   # rows that aren't processes have PIDs below 0
+
+    def _add_kernel_memory(self, processes, icons):
+        """Show the kernel's memory on its row, and each active zram device
+        (compressed RAM disk or swap) as a row under it"""
+        kernel = processes.get(self.KERNEL_PID)
+        if kernel is None:
+            return
+        try:
+            with open('/proc/meminfo') as f:
+                meminfo = {line.split(':')[0]: int(line.split()[1]) for line in f}
+            kernel_bytes = sum(meminfo.get(k, 0) for k in self.KERNEL_MEMINFO_FIELDS) * 1024
+            kernel.memory_mb = kernel_bytes / ProcessManagerConfig.BYTES_TO_MB
+            kernel.memory_percent = kernel_bytes / self.total_memory_bytes * 100.0
+        except (OSError, ValueError, IndexError):
+            pass
+        for device in self._zram_devices():
+            processes[device.pid] = device
+            if icons and device.icon is None:
+                device.icon = icons.icon(self._zram_icon_key(icons))
+
+    @staticmethod
+    def _zram_icon_key(icons):
+        for name in ('media-memory', 'drive-harddisk-solidstate', 'drive-harddisk'):
+            if icons.theme.has_icon(name):
+                return 'theme:' + name
+        return None
+
+    def _zram_devices(self):
+        """ProcessInfo rows for the zram devices in use (mounted or swap),
+        from /sys/block/zram*/mm_stat (any user can read it)"""
+        uses = {}
+        try:
+            with open('/proc/mounts') as f:
+                for line in f:
+                    source, target = line.split()[:2]
+                    if source.startswith('/dev/zram'):
+                        uses.setdefault(source[5:], []).append(f"mounted at {target}")
+            with open('/proc/swaps') as f:
+                for line in f.readlines()[1:]:
+                    if line.startswith('/dev/zram'):
+                        uses.setdefault(line.split()[0][5:], []).append("swap")
+        except OSError:
+            pass
+        devices = []
+        for name in sorted(uses):
+            try:
+                with open(f'/sys/block/{name}/mm_stat') as f:
+                    stat = [int(x) for x in f.read().split()]
+                with open(f'/sys/block/{name}/comp_algorithm') as f:
+                    algorithm = re.search(r'\[(\S+)\]', f.read())
+                number = int(name[4:])
+            except (OSError, ValueError, IndexError):
+                continue
+            stored, compressed, used = stat[0], stat[1], stat[2]
+            ratio = f", {stored / compressed:.1f}:1" if compressed and stored >= 1024 ** 2 else ""
+            what = (f"{', '.join(uses[name])}: {_size_text(stored)} stored in {_size_text(used)} of RAM"
+                    f" ({algorithm.group(1) if algorithm else 'compressed'}{ratio})")
+            devices.append(ProcessInfo(
+                pid=self.PSEUDO_PID_BASE - number, name=name, ppid=self.KERNEL_PID,
+                memory_mb=used / ProcessManagerConfig.BYTES_TO_MB,
+                memory_percent=used / self.total_memory_bytes * 100.0,
+                status="Swap" if uses[name] == ["swap"] else "Mounted",
+                user="root", cmdline=what))
+        return devices
+
+    def _app_icons(self):
+        """The process icon lookup, once the tree view exists (it needs GTK)"""
+        if self._icon_resolver is None and self.process_store is not None:
+            try:
+                self._icon_resolver = AppIconResolver()
+            except Exception as e:
+                self.logger.warning(f"Process icons unavailable: {e}")
+                self._icon_resolver = False
+        return self._icon_resolver or None
+
+    def _read_static_process_info(self, pid: int, comm: str) -> Tuple[str, str, str, list]:
+        """(name, command line, user, arguments) of a process"""
+        try:
+            with open(f'/proc/{pid}/cmdline', 'rb') as f:
+                args = [a.decode(errors='replace') for a in f.read().split(b'\0') if a]
+        except OSError:
+            args = []
+        # The kernel cuts the name to 15 characters; use the program's file
+        # name instead when it starts with the cut name (as psutil does)
+        name = comm
+        if len(comm) >= 15 and args:
+            exe = os.path.basename(args[0])
+            if exe.startswith(comm):
+                name = exe
+        try:
+            uid = os.stat(f'/proc/{pid}').st_uid
+        except OSError:
+            uid = None
+        return name, ' '.join(args) or name, self._user_name(uid), args
+
+    def _user_name(self, uid: Optional[int]) -> str:
+        if uid is None:
+            return "unknown"
+        name = self._user_names.get(uid)
+        if name is None:
+            try:
+                name = pwd.getpwuid(uid).pw_name
+            except KeyError:
+                name = str(uid)
+            self._user_names[uid] = name
+        return name
+
+    @staticmethod
+    def _read_total_memory_bytes() -> int:
+        try:
+            with open('/proc/meminfo', 'r') as f:
+                for line in f:
+                    if line.startswith('MemTotal:'):
+                        return int(line.split()[1]) * 1024
+        except (OSError, ValueError, IndexError):
+            pass
+        return 1024 ** 3  # 1 GB fallback
 
     def _format_process_status(self, status: str) -> str:
         """Convert process status code to readable format"""
@@ -331,141 +424,6 @@ class ProcessManager:
         
         return status_map.get(status, status.capitalize() if status else 'Unknown')
 
-    def _get_cpu_core_count(self) -> int:
-        """Get the number of CPU cores"""
-        try:
-            with open("/proc/cpuinfo", 'r') as f:
-                return len([line for line in f if line.startswith("processor")])
-        except:
-            return 1  # Fallback to 1 core
-
-
-    def _get_total_cpu_time(self) -> int:
-        """Get total CPU time from /proc/stat"""
-        try:
-            with open("/proc/stat", 'r') as f:
-                line = f.readline()
-                # First line is: cpu user nice system idle iowait irq softirq steal guest guest_nice
-                fields = line.split()
-                if fields[0] == 'cpu':
-                    # Sum all time values
-                    return sum(int(field) for field in fields[1:])
-        except:
-            return 0
-
-    def _calculate_all_cpu_percentages(self, processes: Dict[int, ProcessInfo]):
-        """Calculate CPU percentages for all processes in batch"""
-        try:
-            current_time = time.time()
-            current_total_time = self._get_total_cpu_time()
-            
-            # Skip calculation if we don't have previous data or enough time has passed
-            time_delta = current_time - self.last_cpu_update
-            self.logger.info(f"CPU calculation: time_delta={time_delta:.2f}s, prev_total_time={self.prev_total_time}")
-            
-            if self.prev_total_time == 0:
-                self.logger.info("First CPU measurement - initializing baseline data")
-                # First measurement - just store baseline data
-                self.last_cpu_update = current_time
-                self.prev_total_time = current_total_time
-                for pid, process in processes.items():
-                    self._store_process_cpu_time(pid)
-                return
-            
-            if time_delta < 0.5:  # Minimum 0.5 second interval
-                self.logger.info(f"Skipping CPU calculation - time interval too short ({time_delta:.2f}s)")
-                return
-            
-            # Calculate total CPU time delta
-            total_time_delta = current_total_time - self.prev_total_time
-            
-            self.logger.info(f"Total CPU time delta: {total_time_delta} over {time_delta:.2f}s")
-            
-            if total_time_delta <= 0:
-                self.logger.warning(f"Invalid total CPU time delta: {total_time_delta}")
-                return  # No CPU time passed, skip calculation
-            
-            # Calculate CPU percentage for each process
-            calculated_count = 0
-            for pid, process in processes.items():
-                try:
-                    current_proc_time = self._get_process_cpu_time(pid)
-                    if current_proc_time is None:
-                        continue
-                    
-                    if pid in self.prev_proc_times:
-                        proc_time_delta = current_proc_time - self.prev_proc_times[pid]
-
-                        # Calculate CPU percentage using the standard method
-                        # CPU% = (process_cpu_time_delta / total_cpu_time_delta) * 100
-                        # This gives percentage relative to ONE core (0-100%)
-                        if total_time_delta > 0:
-                            cpu_percent = (proc_time_delta / total_time_delta) * 100.0
-                        else:
-                            cpu_percent = 0.0
-
-                        # Cap at reasonable values (0-100% per core, can go up to 100*cores for multi-threaded)
-                        cpu_percent = min(max(cpu_percent, 0.0), 100.0 * self.cpu_cores)
-                        process.cpu_percent = round(cpu_percent, 1)
-                        calculated_count += 1
-                        
-                    
-                    # Store current values for next calculation
-                    self.prev_proc_times[pid] = current_proc_time
-                    
-                except Exception as e:
-                    # Process may have disappeared
-                    continue
-            
-            if calculated_count > 0:
-                self.logger.info(f"Successfully calculated CPU percentages for {calculated_count} processes")
-            else:
-                self.logger.warning("No CPU percentages were calculated - this may indicate an issue")
-            
-            # Update tracking variables
-            self.prev_total_time = current_total_time
-            self.last_cpu_update = current_time
-            
-            # Clean up old process entries
-            current_pids = set(processes.keys())
-            old_pids = set(self.prev_proc_times.keys()) - current_pids
-            for old_pid in old_pids:
-                del self.prev_proc_times[old_pid]
-                
-        except Exception as e:
-            self.logger.error(f"Error calculating CPU percentages: {e}")
-
-    def _get_process_cpu_time(self, pid: int) -> Optional[int]:
-        """Get total CPU time for a process from /proc/[pid]/stat"""
-        try:
-            stat_path = f"/proc/{pid}/stat"
-            if not os.path.exists(stat_path):
-                return None
-            
-            with open(stat_path, 'r') as f:
-                fields = f.read().split()
-                
-            if len(fields) < 17:  # Need at least fields 13-16
-                return None
-            
-            # Extract CPU time fields (in clock ticks)
-            utime = int(fields[13])   # User mode time
-            stime = int(fields[14])   # Kernel mode time
-            cutime = int(fields[15])  # Children user time  
-            cstime = int(fields[16])  # Children kernel time
-            
-            # Total time for this process
-            return utime + stime + cutime + cstime
-            
-        except (IOError, OSError, ValueError, IndexError):
-            return None
-
-    def _store_process_cpu_time(self, pid: int):
-        """Store current CPU time for a process for future calculation"""
-        cpu_time = self._get_process_cpu_time(pid)
-        if cpu_time is not None:
-            self.prev_proc_times[pid] = cpu_time
-
     def build_process_tree(self, processes: Dict[int, ProcessInfo]) -> List[ProcessInfo]:
         """Build a hierarchical process tree from flat process list"""
         try:
@@ -500,10 +458,10 @@ class ProcessManager:
             return []
 
     def _sort_children_recursively(self, processes: List[ProcessInfo]):
-        """Recursively sort children by name"""
+        """Recursively sort children by name (zram devices first, under the kernel)"""
         for proc in processes:
             if proc.children:
-                proc.children.sort(key=lambda p: p.name.lower())
+                proc.children.sort(key=lambda p: (p.pid > 0, p.name.lower()))
                 self._sort_children_recursively(proc.children)
 
     def _calculate_cumulative_usage(self, processes: List):
@@ -535,7 +493,7 @@ class ProcessManager:
                 total_memory += child.memory_mb
             
             # Update the process with cumulative values
-            process.cpu_percent = round(total_cpu, 1)
+            process.cpu_percent = round(total_cpu, 2)
             process.memory_mb = round(total_memory, 1)
             
             
@@ -545,6 +503,11 @@ class ProcessManager:
     def update_processes(self):
         """Update the process list and tree structure"""
         try:
+            # After a long pause (the tab was hidden) the CPU usage would be an
+            # average over the whole pause: show a fresh one shortly after
+            stale = (self.last_cpu_update and
+                     time.monotonic() - self.last_cpu_update > 2 * self.update_interval + 1)
+
             # Scan current processes
             new_processes = self.scan_processes()
             
@@ -555,15 +518,18 @@ class ProcessManager:
             # Update GUI if available
             if self.process_store:
                 self.update_process_tree_view()
-                
+
+            if stale:
+                GLib.timeout_add(500, lambda: self.update_processes() and False)
+
         except Exception as e:
             self.logger.error(f"Error updating processes: {e}")
 
     def create_process_tree_view(self) -> Gtk.TreeView:
         """Create the process tree view widget"""
         try:
-            # Create tree store (PID, Name, CPU%, Memory MB, Status, User, Command Line)
-            self.process_store = self.widget_factory.create_tree_store([int, str, str, str, str, str, str])
+            # Create tree store (PID, Name, CPU%, Memory MB, Status, User, Command Line, Icon)
+            self.process_store = self.widget_factory.create_tree_store([int, str, str, str, str, str, str, Gio.Icon])
 
             # Create tree view
             self.process_tree_view = self.widget_factory.create_tree_view(model=self.process_store)
@@ -583,7 +549,22 @@ class ProcessManager:
 
             for title, column_id, width in columns:
                 renderer = self.widget_factory.create_cell_renderer_text()
-                column = self.widget_factory.create_tree_view_column(title, renderer, text_column=column_id)
+                if column_id == 1:
+                    # The process's icon in front of its name
+                    column = Gtk.TreeViewColumn(title)
+                    icon_renderer = Gtk.CellRendererPixbuf()
+                    icon_renderer.set_padding(2, 0)
+                    column.pack_start(icon_renderer, False)
+                    column.add_attribute(icon_renderer, "gicon", ProcessManager.ICON_COLUMN)
+                    column.pack_start(renderer, True)
+                    column.add_attribute(renderer, "text", column_id)
+                else:
+                    column = self.widget_factory.create_tree_view_column(title, renderer, text_column=column_id)
+                if column_id == 0:
+                    # rows that aren't processes (zram devices) have no PID to show
+                    column.set_cell_data_func(renderer, lambda col, cell, model, it, _d:
+                                              cell.set_property('text', str(model.get_value(it, 0))
+                                                                if model.get_value(it, 0) > 0 else ''))
                 column.set_resizable(True)
                 column.set_min_width(width)
                 if column_id in [2, 3]:  # CPU and Memory columns
@@ -593,6 +574,12 @@ class ProcessManager:
             
             # Set up selection
             self.process_selection = self.process_tree_view.get_selection()
+
+            # Track expanded rows by PID as the user opens and closes them
+            self._expanded_pids = set()
+            self._initial_expand_done = False
+            self.process_tree_view.connect("row-expanded", self._on_row_expanded)
+            self.process_tree_view.connect("row-collapsed", self._on_row_collapsed)
             self.process_selection.set_mode(Gtk.SelectionMode.SINGLE)
             
             # Store reference to callback for later connection
@@ -620,72 +607,55 @@ class ProcessManager:
         try:
             if not self.process_store:
                 return
-            
-            # Save current expansion, selection, and scroll state
-            expanded_paths = self._save_expansion_state()
+
             selected_pid = self._save_selection_state()
-            scroll_position = self._save_scroll_position()
-            
-            self._update_tree_store_without_flashing()
-            
-            # Restore expansion, selection, and scroll state
-            self._restore_expansion_state(expanded_paths)
-            self._restore_selection_state(selected_pid)
-            self._restore_scroll_position(scroll_position)
-            
+            structure_changed = self._update_tree_store_without_flashing()
+
+            # Rows only get added or removed when processes start, exit or
+            # are re-parented. New rows start collapsed and a moved row loses
+            # its expansion and selection, so restore those then (and only then)
+            if structure_changed:
+                self._restore_expansion_state()
+                self._restore_selection_state(selected_pid)
+
         except Exception as e:
             self.logger.error(f"Error updating process tree view: {e}")
-    
-    def _save_expansion_state(self):
-        """Save the current expansion state of the tree view"""
-        expanded_paths = set()
-        try:
-            if not self.process_tree_view:
-                return expanded_paths
-                
-            def check_expanded(model, path, iter, data):
-                if self.process_tree_view.row_expanded(path):
-                    # Get PID to identify the row reliably
-                    pid = model.get_value(iter, 0)
-                    expanded_paths.add(pid)
-                return False
-            
-            self.process_store.foreach(check_expanded, None)
-        except Exception as e:
-            self.logger.error(f"Error saving expansion state: {e}")
-        
-        return expanded_paths
-    
-    def _restore_expansion_state(self, expanded_pids):
-        """Restore the expansion state of the tree view"""
+
+    def _on_row_expanded(self, tree_view, tree_iter, path):
+        self._expanded_pids.add(self.process_store.get_value(tree_iter, 0))
+
+    def _on_row_collapsed(self, tree_view, tree_iter, path):
+        self._expanded_pids.discard(self.process_store.get_value(tree_iter, 0))
+
+    def _restore_expansion_state(self):
+        """Expand the rows of expanded processes; on the first fill, all roots"""
         try:
             if not self.process_tree_view:
                 return
+            tree_view = self.process_tree_view
+            first_fill = not self._initial_expand_done
+            self._expanded_pids &= set(self.processes)   # forget exited processes
+            to_expand = []
 
-            # Track if this is the first time (no saved state)
-            is_first_time = not expanded_pids or len(expanded_pids) == 0
-
-            def restore_expanded(model, path, iter, data):
-                pid = model.get_value(iter, 0)  # PID at column 0
-                name = model.get_value(iter, 1)  # Name at column 1
-
-                parent_iter = model.iter_parent(iter)
-
-                # Only auto-expand root processes on first load
-                if is_first_time and parent_iter is None:  # This is a root process
-                    if name != "kthreadd":
-                        self.process_tree_view.expand_row(path, False)
-                # Restore previously expanded rows (for all processes, not just root)
-                elif expanded_pids and pid in expanded_pids:
-                    self.process_tree_view.expand_row(path, False)
+            def visit(model, path, tree_iter, _data):
+                if first_fill:
+                    # Expand the root processes, except the kernel threads
+                    if model.iter_parent(tree_iter) is None and model.get_value(tree_iter, 1) != "kthreadd":
+                        to_expand.append(path.copy())
+                elif model.get_value(tree_iter, 0) in self._expanded_pids and not tree_view.row_expanded(path):
+                    to_expand.append(path.copy())
                 return False
 
-            # Use GLib.idle_add to ensure the tree is fully built before expanding
-            GLib.idle_add(lambda: self.process_store.foreach(restore_expanded, None))
+            self.process_store.foreach(visit, None)
+            # foreach lists parents before children, so parents open first
+            for path in to_expand:
+                tree_view.expand_row(path, False)
+            if first_fill and self.process_store.iter_n_children(None) > 0:
+                self._initial_expand_done = True
 
         except Exception as e:
             self.logger.error(f"Error restoring expansion state: {e}")
-    
+
     def _save_selection_state(self):
         """Save the currently selected process PID"""
         try:
@@ -701,58 +671,24 @@ class ProcessManager:
             return None
     
     def _restore_selection_state(self, selected_pid):
-        """Restore the selection state by PID"""
+        """Select the process again if its row was replaced (without scrolling)"""
         try:
             if not selected_pid or not self.process_tree_view or not self.process_selection:
                 return
-            
+            if self._save_selection_state() == selected_pid:
+                return  # still selected
+
             def find_and_select(model, path, iter, data):
-                pid = model.get_value(iter, 0)
-                if pid == selected_pid:
+                if model.get_value(iter, 0) == selected_pid:
                     self.process_selection.select_iter(iter)
-                    # Scroll to the selected row
-                    self.process_tree_view.scroll_to_cell(path, None, True, 0.5, 0.0)
                     return True  # Stop iteration
                 return False
-            
-            # Use GLib.idle_add to ensure the tree is fully built before selecting
-            GLib.idle_add(lambda: self.process_store.foreach(find_and_select, None))
-            
+
+            self.process_store.foreach(find_and_select, None)
+
         except Exception as e:
             self.logger.error(f"Error restoring selection state: {e}")
-    
-    def _save_scroll_position(self):
-        """Save the current scroll position of the tree view"""
-        try:
-            if not self.process_tree_view or not self.process_tree_view.get_parent():
-                return None
-            
-            # Get the scrolled window that contains the tree view
-            scrolled_window = self.process_tree_view.get_parent()
-            if hasattr(scrolled_window, 'get_vadjustment'):
-                vadj = scrolled_window.get_vadjustment()
-                return vadj.get_value()
-            return None
-        except Exception as e:
-            self.logger.error(f"Error saving scroll position: {e}")
-            return None
-    
-    def _restore_scroll_position(self, scroll_position):
-        """Restore the scroll position of the tree view"""
-        try:
-            if scroll_position is None or not self.process_tree_view or not self.process_tree_view.get_parent():
-                return
-            
-            # Get the scrolled window that contains the tree view
-            scrolled_window = self.process_tree_view.get_parent()
-            if hasattr(scrolled_window, 'get_vadjustment'):
-                vadj = scrolled_window.get_vadjustment()
-                # Use GLib.idle_add to ensure the tree is fully updated before scrolling
-                GLib.idle_add(lambda: vadj.set_value(scroll_position))
-                
-        except Exception as e:
-            self.logger.error(f"Error restoring scroll position: {e}")
-    
+
     def _flatten_process_tree(self, process_list, result_dict, parent_pid=None):
         """Flatten the process tree into a PID -> ProcessInfo mapping (parents before children)"""
         for process_info in process_list:
@@ -769,17 +705,24 @@ class ProcessManager:
         return [
             process_info.pid,
             process_info.name,
-            f"{process_info.cpu_percent:.1f}",
+            f"{process_info.cpu_percent:.2f}",
             f"{process_info.memory_mb:.1f}",
             process_info.status,
             process_info.user,
             cmdline,
+            process_info.icon,
         ]
 
     def _update_process_row(self, tree_iter, process_info):
-        """Update a single process row in the tree store"""
+        """Update a single process row in the tree store, if its values changed.
+
+        Every set() makes the tree view re-measure and redraw that row, and
+        most rows (sleeping processes) don't change between updates."""
         try:
-            self.process_store.set(tree_iter, list(range(7)), self._row_values(process_info))
+            values = self._row_values(process_info)
+            if self._row_cache.get(process_info.pid) != values:
+                self.process_store.set(tree_iter, list(range(len(values))), values)
+                self._row_cache[process_info.pid] = values
         except Exception as e:
             self.logger.error(f"Error updating process row: {e}")
     
@@ -788,6 +731,7 @@ class ProcessManager:
         try:
             # Clear existing data
             self.process_store.clear()
+            self._row_cache.clear()
             
             # Add processes to tree store
             self._add_processes_to_store(None, self.process_tree)
@@ -803,8 +747,11 @@ class ProcessManager:
         and using an iter that pointed into that subtree makes GTK free
         invalid memory and abort the application. A row reference instead
         reports itself invalid once its row is gone.
+
+        Returns True if rows were added or removed.
         """
         store = self.process_store
+        structure_changed = False
         try:
             current = {}
             self._flatten_process_tree(self.process_tree, current)
@@ -845,6 +792,7 @@ class ProcessManager:
                         seen.add(pid)
                         continue
                 store.remove(tree_iter)
+                structure_changed = True
 
             # Pass 2: update the rows that are left and add the missing ones
             # (new processes, and live descendants of removed rows). current
@@ -857,19 +805,30 @@ class ProcessManager:
                     self._update_process_row(tree_iter, proc)
                     continue
                 parent_iter = iter_of(refs.get(expected_parent(proc)))
-                new_iter = store.append(parent_iter, self._row_values(proc))
+                values = self._row_values(proc)
+                new_iter = store.append(parent_iter, values)
+                self._row_cache[pid] = values
                 refs[pid] = Gtk.TreeRowReference.new(store, store.get_path(new_iter))
+                structure_changed = True
+
+            if structure_changed:
+                # Forget the cached rows of exited processes
+                self._row_cache = {pid: v for pid, v in self._row_cache.items() if pid in current}
 
         except Exception as e:
             self.logger.error(f"Error updating process tree store: {e}")
             self._fallback_to_full_rebuild()
+            structure_changed = True
+        return structure_changed
 
     def _add_processes_to_store(self, parent_iter, processes):
         """Recursively add processes to the tree store"""
         try:
             for proc in processes:
                 # Add process to store
-                iter = self.process_store.append(parent_iter, self._row_values(proc))
+                values = self._row_values(proc)
+                iter = self.process_store.append(parent_iter, values)
+                self._row_cache[proc.pid] = values
 
                 # Add children recursively
                 if proc.children:
@@ -1332,7 +1291,7 @@ Basic Details:
   Parent PID: {}
 
 Performance:
-  CPU Usage: {:.1f}%
+  CPU Usage: {:.2f}% (of all CPU threads)
   Memory Usage: {:.1f} MB
   Command Line: {}
 
@@ -1520,7 +1479,7 @@ Performance:
         try:
             self.logger.info(f"execute_process_action called: action={action_type}, pid={selected_pid}")
             
-            if not selected_pid:
+            if not selected_pid or selected_pid <= 0:
                 self.logger.warning("No process selected for action")
                 return
             
@@ -1604,9 +1563,10 @@ Performance:
                 return
             
             model, tree_iter = self.process_selection.get_selected()
-            if tree_iter:
-                self.selected_process_pid = model.get_value(tree_iter, 0)  # Get PID from first column
-            else:
+            pid = model.get_value(tree_iter, 0) if tree_iter else None
+            if pid and pid > 0:
+                self.selected_process_pid = pid
+            else:   # nothing selected, or a row that isn't a process (zram)
                 self.selected_process_pid = None
                 
         except Exception as e:

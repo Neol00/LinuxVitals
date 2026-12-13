@@ -20,6 +20,7 @@ import os
 import gi
 from typing import Optional, Dict, List, Tuple, Any, Callable, Union
 from gi.repository import Gtk, GLib
+from utils.cpu_name import exact_cpu_name
 
 # Configuration constants
 class CPUManagerConfig:
@@ -54,7 +55,6 @@ class CPUManager:
         self.settings_applier = settings_applier
         self.monitor_tab_manager = None
 
-        self.monitor_task_id = None
         self.control_task_id = None
 
         self.cpu_load_history = {i: [0] * CPUManagerConfig.CPU_LOAD_HISTORY_SIZE for i in range(self.cpu_file_search.thread_count)}
@@ -72,9 +72,6 @@ class CPUManager:
         """Set the monitor tab manager for conditional label creation"""
         self.monitor_tab_manager = monitor_tab_manager
 
-        # Schedule monitor tasks on startup
-        self.schedule_monitor_tasks()
-
         # Initialize dictionaries for GUI components
         self.clock_labels = {}
         self.progress_bars = {}
@@ -90,7 +87,6 @@ class CPUManager:
         self.governor_dropdown = None
         self.boost_checkbutton = None
         self.tdp_scale = None
-        self.pbo_curve_scale = None
 
         # Set of valid CPU governors
         self.valid_governors = frozenset([
@@ -106,17 +102,8 @@ class CPUManager:
         self.prev_package_throttle_time = [None] * self.cpu_file_search.thread_count
         self.is_throttling = False  # Flag to indicate if throttling is occurring
 
-    def schedule_monitor_tasks(self):
-        # Schedule the periodic tasks for the monitor tab with the specified update interval
-        if self.monitor_task_id:
-            GLib.source_remove(self.monitor_task_id)
-        self.monitor_task_id = GLib.timeout_add(int(self.update_interval * 1000), self.run_monitor_tasks)
-
-    def stop_monitor_tasks(self):
-        # Stop the periodic tasks for the monitor tab if they are running
-        if self.monitor_task_id:
-            GLib.source_remove(self.monitor_task_id)
-            self.monitor_task_id = None
+    def get_update_interval_ms(self) -> int:
+        return int(self.update_interval * 1000)
 
     def schedule_control_tasks(self):
         # Schedule the periodic tasks for the control tab with the specified update interval
@@ -130,22 +117,17 @@ class CPUManager:
             GLib.source_remove(self.control_task_id)
             self.control_task_id = None
 
-    def run_monitor_tasks(self):
-        # Execute the monitor tasks periodically
+    def update_monitor(self):
+        # One monitor tab update (scheduled by the main window together with
+        # memory, disk and GPU, so the window repaints once per interval)
         try:
             self.update_cpu_load()
             self.update_clock_speeds()
             self.read_package_temperature()
             self.get_current_governor()
             self.update_throttle()
-            # Memory monitoring will be handled by main app
         except Exception as e:
             self.logger.error("Failed to run monitor tasks: %s", e)
-
-        # Only reschedule if the task ID is still valid (i.e., periodic tasks haven't been stopped)
-        if self.monitor_task_id:
-            self.schedule_monitor_tasks()
-        return False  # Prevent automatic re-scheduling by GLib
 
     def run_control_tasks(self):
         # Execute the control tasks periodically
@@ -162,8 +144,9 @@ class CPUManager:
         self.update_interval = round(max(CPUManagerConfig.MIN_UPDATE_INTERVAL, min(CPUManagerConfig.MAX_UPDATE_INTERVAL, interval)), 1)
         self.logger.info(f"Update interval set to {self.update_interval} seconds")
         self.config_manager.set_setting("Settings", "update_interval", f"{self.update_interval:.1f}")
-        self.schedule_monitor_tasks()
-        self.schedule_control_tasks()
+        # Only restart the control task if it runs (i.e. the Control tab is shown)
+        if self.control_task_id:
+            self.schedule_control_tasks()
 
     def setup_gui_components(self):
         # Set up references to GUI components from the shared dictionary
@@ -185,8 +168,6 @@ class CPUManager:
             self.boost_checkbutton = self.gui_components['boost_checkbutton']
             self.tdp_scale = self.gui_components['tdp_scale']
             self.apply_tdp_button = self.gui_components['apply_tdp_button']
-            self.pbo_curve_scale = self.gui_components['pbo_curve_scale']
-            self.apply_pbo_button = self.gui_components['apply_pbo_button']
             self.epb_dropdown = self.gui_components['epb_dropdown']
         except KeyError as e:
             self.logger.error(f"Error setting up cpu_manager gui_components: Component {e} not found")
@@ -253,6 +234,7 @@ class CPUManager:
             # Create a dictionary with the CPU information
             cpu_info = {
                 "Model Name": model_name,
+                "CPU Name": exact_cpu_name(cpuinfo_file),
                 "Cache Sizes": cache_sizes,
                 "Total RAM (MB)": total_ram or 0,
                 "Min (MHz)": min_allowed_freqs,
@@ -1161,7 +1143,8 @@ class CPUManager:
             self.privileged_actions.run_pkexec_command(
                 full_command, 
                 success_callback=self._speed_limit_success_callback, 
-                failure_callback=self._speed_limit_failure_callback
+                failure_callback=self._speed_limit_failure_callback,
+                boot_settings=self._speed_limit_settings()
             )
         else:
             if not any_active_checkbutton:
@@ -1171,16 +1154,22 @@ class CPUManager:
                 self.logger.info("No valid commands generated to apply clock speed limits.")
                 self._set_apply_min_max_sensitivity(True)
 
+    def _speed_limit_settings(self):
+        """The frequency limits as saved (thread numbers as strings, as
+        they are when loaded from the config)"""
+        return {
+            "min_speeds": {str(i): s.get_value() for i, s in self.min_scales.items() if s.get_value() > 0},
+            "max_speeds": {str(i): s.get_value() for i, s in self.max_scales.items() if s.get_value() > 0},
+        }
+
     def _speed_limit_success_callback(self):
         """Handle successful execution of speed limit commands"""
         self.logger.info("Successfully applied CPU clock speed limits.")
         self._set_apply_min_max_sensitivity(True)
         
-        settings_to_save = {
-            "min_speeds": {i: self.min_scales[i].get_value() for i in self.min_scales if self.min_scales[i].get_value() > 0},
-            "max_speeds": {i: self.max_scales[i].get_value() for i in self.max_scales if self.max_scales[i].get_value() > 0},
-            "checked_threads": {i: self.cpu_max_min_checkbuttons[i].get_active() for i in self.cpu_max_min_checkbuttons}
-        }
+        settings_to_save = self._speed_limit_settings()
+        settings_to_save["checked_threads"] = {i: self.cpu_max_min_checkbuttons[i].get_active()
+                                               for i in self.cpu_max_min_checkbuttons}
         self._save_applied_settings(settings_to_save)
 
     def _speed_limit_failure_callback(self, error_message):
@@ -1240,7 +1229,8 @@ class CPUManager:
                     self.privileged_actions.run_pkexec_command(
                         full_command, 
                         success_callback=lambda: self._governor_success_callback(selected_governor, dropdown), 
-                        failure_callback=lambda error: self._governor_failure_callback(error, dropdown)
+                        failure_callback=lambda error: self._governor_failure_callback(error, dropdown),
+                        boot_settings={"governor": selected_governor}
                     )
                 else:
                     self.logger.error("Failed to create command list for governor change.")
@@ -1334,7 +1324,9 @@ class CPUManager:
             if command_list:
                 # If there are commands to execute, run them with pkexec
                 full_command = ' && '.join(command_list)
-                self.privileged_actions.run_pkexec_command(full_command, success_callback=success_callback, failure_callback=failure_callback)
+                self.privileged_actions.run_pkexec_command(full_command, success_callback=success_callback,
+                                                           failure_callback=failure_callback,
+                                                           boot_settings={"boost": is_enabled})
             else:
                 self.logger.error("No commands generated to toggle CPU boost.")
                 self.schedule_control_tasks()
@@ -1402,7 +1394,9 @@ class CPUManager:
             set_tdp_sensitivity()
 
             command, tdp_value_microwatts = create_tdp_command(tdp_file)
-            self.privileged_actions.run_pkexec_command(command, success_callback=success_callback, failure_callback=failure_callback)
+            self.privileged_actions.run_pkexec_command(command, success_callback=success_callback,
+                                                       failure_callback=failure_callback,
+                                                       boot_settings={"tdp": tdp_value_microwatts})
             return True
 
         except Exception as e:
@@ -1410,129 +1404,86 @@ class CPUManager:
             self.apply_tdp_button.set_sensitive(True)
             return False
 
-    def set_ryzen_tdp(self, widget=None):
-        # Set the TDP (Thermal Design Power) for AMD Ryzen CPUs
-        try:
-            def set_tdp_sensitivity():
-                self.apply_tdp_button.set_sensitive(False)
+    def _run_amd_module(self, module, args, boot_settings, on_success, done):
+        """Run utils/<module>.py as root (pkexec); done(ok, message) gets
+        the SMU's answer that the module prints as JSON"""
+        import json
+        import sys
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              'utils', f'{module}.py')
+        argv = [os.path.realpath(sys.executable), '-I', script] + [str(a) for a in args]
+        result = {}
 
-            def validate_cpu_type():
-                # Validate the CPU type
-                if self.cpu_file_search.cpu_type != "Other":
-                    self.logger.error("TDP control with ryzen_smu is only supported for AMD Ryzen CPUs.")
-                    return False
-                return True
-
-            def create_tdp_command():
-                # Create the command to set the TDP value
-                tdp_value_watts = self.tdp_scale.get_value()
-                tdp_value_milliwatts = int(tdp_value_watts * CPUManagerConfig.WATTS_TO_MILLIWATTS)
-                command = f"printf '%0*x' 48 {tdp_value_milliwatts} | fold -w 2 | tac | tr -d '\\n' | xxd -r -p | tee /sys/kernel/ryzen_smu_drv/smu_args && printf '\\x53' | tee /sys/kernel/ryzen_smu_drv/rsmu_cmd"
-                return command, tdp_value_milliwatts
-
-            def success_callback():
-                # Handle successful execution of pkexec command
-                self.logger.info(f"Successfully set TDP")
-                self.apply_tdp_button.set_sensitive(True)
+        def output(stdout):
+            for line in reversed((stdout or '').strip().splitlines()):
                 try:
-                    self.settings_applier.applied_settings["tdp"] = tdp_value_milliwatts
-                    self.settings_applier.save_settings()
-                except Exception as e:
-                    self.logger.error(f"Error saving the applied AMD Ryzen TDP setting: {e}")
+                    result.update(json.loads(line))
+                    break
+                except ValueError:
+                    continue
 
-            def failure_callback(error_message):
-                # Handle failures from pkexec command
-                if error_message == 'canceled':
-                    self.logger.info("User canceled the TDP pkexec prompt.")
-                else:
-                    self.logger.error(f"Failed to set TDP for Ryzen CPU: {error_message}")
-                self.apply_tdp_button.set_sensitive(True)
+        def success():
+            self.logger.info(f"{module} {args}: {result.get('message', '')}")
+            on_success()
+            done(True, result.get('message', "Applied."))
 
-            if not validate_cpu_type():
-                return False
+        def failure(error):
+            if error == 'canceled':
+                done(False, "Canceled.")
+                return
+            message = result.get('message') or f"Failed ({error})."
+            self.logger.error(f"{module} {args} failed: {message}")
+            done(False, message)
 
-            if not self.global_state.is_ryzen_smu_installed():
-                self.logger.error("ryzen_smu is not installed.")
-                return False
+        self.privileged_actions.run_pkexec_command(
+            argv, success_callback=success, failure_callback=failure, output_callback=output,
+            boot_settings=boot_settings)
 
-            set_tdp_sensitivity()
+    def set_curve_optimizer(self, offset, done):
+        """Set the AMD Curve Optimizer offset for all cores (utils/amd_curve_optimizer.py)"""
+        offset = int(offset)
+        self._run_amd_module('amd_curve_optimizer', ['--offset', offset],
+                             {"curve_optimizer": offset or None},
+                             lambda: self.settings_applier.set_curve_optimizer_setting(offset), done)
 
-            command, tdp_value_milliwatts = create_tdp_command()
-            self.privileged_actions.run_pkexec_command(command, success_callback=success_callback, failure_callback=failure_callback)
-            return True
+    def set_amd_power_limits(self, values, done, mode=None):
+        """Set AMD power limits, {limit key: mW, or °C for tctl}, and/or a
+        power mode (utils/amd_power_limits.py)"""
+        values = {k: int(v) for k, v in values.items()}
+        args = [a for k, v in values.items() for a in (f'--{k}', v)]
+        saved = dict(values)
+        if mode:
+            args += ['--mode', mode]
+            saved['mode'] = mode
+        self._run_amd_module('amd_power_limits', args, {"amd_power": saved},
+                             lambda: self.settings_applier.set_amd_power_setting(saved), done)
 
-        except Exception as e:
-            self.logger.error(f"Error setting Ryzen TDP: {e}")
-            self.apply_tdp_button.set_sensitive(True)
-            return False
+    def set_igpu_curve_optimizer(self, offset, done):
+        """Set the AMD iGPU curve offset (utils/amd_curve_optimizer.py)"""
+        offset = int(offset)
+        self._run_amd_module('amd_curve_optimizer', ['--igpu-offset', offset],
+                             {"igpu_curve_optimizer": offset or None},
+                             lambda: self.settings_applier.set_igpu_curve_optimizer_setting(offset), done)
 
-    def set_pbo_curve_offset(self, widget=None):
-        try:
-            def set_pbo_sensitivity():
-                self.apply_pbo_button.set_sensitive(False)
+    def read_amd_values(self, done):
+        """Read the AMD values that need root; done(ok, result dict or message)"""
+        import json
+        import sys
+        script = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                              'utils', 'amd_read_values.py')
+        result = {}
 
-            def validate_cpu_type():
-                # Validate the CPU type
-                if self.cpu_file_search.cpu_type != "Other":
-                    self.logger.error("PBO curve setting is only supported for AMD Ryzen CPUs.")
-                    return False
-                return True
-
-            def create_pbo_command(offset_value):
-                # Create the command to set the PBO curve offset value for all cores
-                commands = []
-                physical_cores = self.parse_cpu_info(self.cpu_file_search.proc_files['cpuinfo'])[2]
-
-                # Convert the positive offset_value to a negative offset
-                offset_value = -offset_value
-
-                # Convert offset_value to a 16-bit two's complement representation
-                if offset_value < 0:
-                    offset_value = (1 << CPUManagerConfig.BINARY_SHIFT_16) + offset_value
-
-                for core_id in range(physical_cores):
-                    # Calculate smu_args_value for each core
-                    smu_args_value = ((core_id & 8) << 5 | core_id & 7) << 20 | (offset_value & CPUManagerConfig.TWO_COMPLEMENT_MASK)
-                    commands.append(f"echo {smu_args_value} | tee /sys/kernel/ryzen_smu_drv/smu_args > /dev/null")
-                    commands.append(f"echo '0x35' | tee /sys/kernel/ryzen_smu_drv/mp1_smu_cmd > /dev/null")
-                return " && ".join(commands)
-
-            def success_callback():
-                self.logger.info(f"Successfully set PBO curve offset using scale value.")
-                self.apply_pbo_button.set_sensitive(True)
+        def output(stdout):
+            for line in reversed((stdout or '').strip().splitlines()):
                 try:
-                    # Update applied_settings with the PBO offset value
-                    self.settings_applier.applied_settings["pbo_offset"] = offset_value
-                    self.settings_applier.save_settings()
-                except Exception as e:
-                    self.logger.error(f"Error saving the applied PBO offset setting: {e}")
-
-            def failure_callback(error_message):
-                # Handle failures from pkexec command
-                if error_message == 'canceled':
-                    self.logger.info("User canceled the PBO curve setting pkexec prompt.")
-                else:
-                    self.logger.error(f"Failed to set PBO curve offset: {error_message}")
-                self.apply_pbo_button.set_sensitive(True)
-
-            if not validate_cpu_type():
-                return False
-
-            if not self.global_state.is_ryzen_smu_installed():
-                self.logger.error("ryzen_smu is not installed.")
-                return False
-
-            set_pbo_sensitivity()
-
-            offset_value = int(self.pbo_curve_scale.get_value())
-            command = create_pbo_command(offset_value)
-            self.privileged_actions.run_pkexec_command(command, success_callback=success_callback, failure_callback=failure_callback)
-            return True
-
-        except Exception as e:
-            self.logger.error(f"Error setting PBO curve offset: {e}")
-            self.apply_pbo_button.set_sensitive(True)
-            return False
+                    result.update(json.loads(line))
+                    break
+                except ValueError:
+                    continue
+        self.privileged_actions.run_pkexec_command(
+            [os.path.realpath(sys.executable), '-I', script], output_callback=output,
+            success_callback=lambda: done(True, result),
+            failure_callback=lambda error: done(False, "canceled" if error == 'canceled' else str(error)))
 
     def set_energy_perf_bias(self, dropdown, param):
         try:
@@ -1592,7 +1543,9 @@ class CPUManager:
                 if command_list:
                     # If there are commands to execute, run them with pkexec
                     full_command = ' && '.join(command_list)
-                    self.privileged_actions.run_pkexec_command(full_command, success_callback=success_callback, failure_callback=failure_callback)
+                    self.privileged_actions.run_pkexec_command(full_command, success_callback=success_callback,
+                                                               failure_callback=failure_callback,
+                                                               boot_settings={"epb": selected_bias})
                 else:
                     self.logger.error("No Intel EPB files found to apply the bias value.")
                     self.epb_dropdown.set_sensitive(True)

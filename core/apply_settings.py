@@ -16,14 +16,26 @@
 # You should have received a copy of the GNU General Public License
 # along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import copy
 import json
 import os
 import atexit
+import shlex
+import shutil
 import subprocess
+import sys
+import tempfile
+import gi
+gi.require_version("Gtk", "4.0")
 from gi.repository import Gtk, GLib
+from utils import system_fingerprint
 
 class SettingsApplier:
     APPLY_SCRIPT_PATH = "/usr/local/bin/apply_linuxvitals_settings.sh"
+    AMD_POWER_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                    'utils', 'amd_power_limits.py')
+    CURVE_OPTIMIZER_SCRIPT = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                          'utils', 'amd_curve_optimizer.py')
     SERVICE_PATH = "/etc/systemd/system/linuxvitals.service"
 
     def __init__(self, logger, global_state, gui_components, widget_factory, cpu_file_search, privileged_actions, config_manager):
@@ -50,11 +62,7 @@ class SettingsApplier:
                 return False
             
             # Check if systemd is installed
-            result = subprocess.run(['which', 'systemctl'], 
-                                    stdout=subprocess.PIPE, 
-                                    stderr=subprocess.PIPE, 
-                                    text=True)
-            if result.returncode != 0:
+            if shutil.which('systemctl') is None:
                 self.logger.info("systemctl command not found - systemd not installed")
                 return False
 
@@ -125,6 +133,7 @@ class SettingsApplier:
                 if os.path.exists(self.APPLY_SCRIPT_PATH) or os.path.exists(self.SERVICE_PATH):
                     self.logger.info("Apply script or systemd service found, enabling Apply On Boot checkbutton.")
                     self.settings_applied_on_boot = True
+                    self.global_state.previous_boot_checkbutton_state = True
                     # Only set active if we have a valid checkbutton
                     if hasattr(self, 'apply_on_boot_checkbutton') and self.apply_on_boot_checkbutton is not None:
                         self.global_state.ignore_boot_checkbutton_toggle = True
@@ -196,9 +205,43 @@ class SettingsApplier:
             if tdp:
                 self.applied_settings["tdp"] = int(tdp)
             
-            pbo_offset = self.config_manager.get_setting('AppliedSettings', 'pbo_offset')
-            if pbo_offset:
-                self.applied_settings["pbo_offset"] = int(pbo_offset)
+            # AMD power limits: amd_power_<ppt|stapm|fast|slow> = mW
+            amd_power = {}
+            for option in self.config_manager.get_options('AppliedSettings'):
+                if option.startswith('amd_power_'):
+                    value = self.config_manager.get_setting('AppliedSettings', option)
+                    key = option[len('amd_power_'):]
+                    if value:
+                        amd_power[key] = value if key == 'mode' else int(value)
+            if amd_power:
+                self.applied_settings["amd_power"] = amd_power
+
+            # "tdp" on AMD was sent with RSMU 0x53: that is the PPT limit on
+            # Ryzen 3000/5000 desktop (kept, as the PPT setting), but a
+            # different command on other AMD CPUs (dropped)
+            if "tdp" in self.applied_settings and self.cpu_file_search.cpu_type != "Intel":
+                from utils import amd_power_limits, amd_smu
+                old = self.applied_settings.pop("tdp")
+                self.config_manager.remove_setting('AppliedSettings', 'tdp')
+                if amd_smu.codename() in (amd_smu.MATISSE, amd_smu.VERMEER):
+                    self.applied_settings.setdefault("amd_power", {})["ppt"] = old
+                    self.config_manager.set_setting('AppliedSettings', 'amd_power_ppt', str(old))
+                    self.logger.info(f"Moved the old AMD tdp setting ({old} mW) to amd_power_ppt")
+                else:
+                    self.logger.info("Removed the old AMD tdp setting (not a PPT command on this CPU)")
+
+            # "pbo_offset" was saved by the earlier PBO code, which never
+            # worked (it wrote text where ryzen_smu expects binary values)
+            if self.config_manager.get_setting('AppliedSettings', 'pbo_offset') is not None:
+                self.config_manager.remove_setting('AppliedSettings', 'pbo_offset')
+                self.logger.info("Removed the old pbo_offset setting (replaced by curve_optimizer)")
+
+            curve_optimizer = self.config_manager.get_setting('AppliedSettings', 'curve_optimizer')
+            if curve_optimizer:
+                self.applied_settings["curve_optimizer"] = int(curve_optimizer)
+            igpu_offset = self.config_manager.get_setting('AppliedSettings', 'igpu_curve_optimizer')
+            if igpu_offset:
+                self.applied_settings["igpu_curve_optimizer"] = int(igpu_offset)
             
             epb = self.config_manager.get_setting('AppliedSettings', 'epb')
             if epb:
@@ -214,6 +257,27 @@ class SettingsApplier:
                         gpu_clocks[option[10:] or 'legacy'] = int(value)
             if gpu_clocks:
                 self.applied_settings["gpu_clocks"] = gpu_clocks
+
+            # GPU clock offsets: gpu_offset_<core|memory>_<gpu key> = MHz
+            gpu_offsets = {}
+            for option in self.config_manager.get_options('AppliedSettings'):
+                for clock in ('core', 'memory'):
+                    prefix = f'gpu_offset_{clock}_'
+                    if option.startswith(prefix):
+                        value = self.config_manager.get_setting('AppliedSettings', option)
+                        if value:
+                            gpu_offsets.setdefault(option[len(prefix):], {})[clock] = int(value)
+            if gpu_offsets:
+                self.applied_settings["gpu_offsets"] = gpu_offsets
+
+            # The CPU the settings were saved on (TDP and PBO values are CPU specific)
+            cpu_model = self.config_manager.get_setting('AppliedSettings', 'cpu_model')
+            if cpu_model:
+                self.applied_settings["cpu_model"] = cpu_model
+
+            # Settings saved in an earlier session count as applied
+            if any(k != "cpu_model" for k in self.applied_settings):
+                self.settings_applied = True
             
             self.logger.info("Applied settings loaded from config.")
         except Exception as e:
@@ -245,8 +309,16 @@ class SettingsApplier:
             if "tdp" in self.applied_settings:
                 self.config_manager.set_setting('AppliedSettings', 'tdp', str(self.applied_settings["tdp"]))
             
-            if "pbo_offset" in self.applied_settings:
-                self.config_manager.set_setting('AppliedSettings', 'pbo_offset', str(self.applied_settings["pbo_offset"]))
+            if "curve_optimizer" in self.applied_settings:
+                self.config_manager.set_setting('AppliedSettings', 'curve_optimizer',
+                                                str(self.applied_settings["curve_optimizer"]))
+
+            for key, mw in self.applied_settings.get("amd_power", {}).items():
+                self.config_manager.set_setting('AppliedSettings', f'amd_power_{key}', str(mw))
+
+            if "igpu_curve_optimizer" in self.applied_settings:
+                self.config_manager.set_setting('AppliedSettings', 'igpu_curve_optimizer',
+                                                str(self.applied_settings["igpu_curve_optimizer"]))
             
             if "epb" in self.applied_settings:
                 self.config_manager.set_setting('AppliedSettings', 'epb', self.applied_settings["epb"])
@@ -254,6 +326,14 @@ class SettingsApplier:
             for key, mhz in self.applied_settings.get("gpu_clocks", {}).items():
                 option = 'gpu_clock' if key == 'legacy' else f'gpu_clock_{key}'
                 self.config_manager.set_setting('AppliedSettings', option, str(mhz))
+
+            for key, values in self.applied_settings.get("gpu_offsets", {}).items():
+                for clock, mhz in values.items():
+                    self.config_manager.set_setting('AppliedSettings', f'gpu_offset_{clock}_{key}', str(mhz))
+
+            # Remember the CPU, to tell later whether TDP / PBO still apply
+            self.applied_settings["cpu_model"] = system_fingerprint.cpu_identity()
+            self.config_manager.set_setting('AppliedSettings', 'cpu_model', self.applied_settings["cpu_model"])
             
             self.settings_applied = True
             self.update_checkbutton_sensitivity()
@@ -272,6 +352,43 @@ class SettingsApplier:
             self.config_manager.remove_setting('AppliedSettings', f'gpu_clock_{gpu_key}')
         else:
             gpu_clocks[gpu_key] = mhz
+        self.save_settings()
+
+    def set_gpu_offset_setting(self, gpu_key, values):
+        """Remember a GPU's clock offsets for Apply on Boot; all 0 forgets them."""
+        gpu_offsets = self.applied_settings.setdefault("gpu_offsets", {})
+        if not any(values.values()):
+            gpu_offsets.pop(gpu_key, None)
+            for clock in ('core', 'memory'):
+                self.config_manager.remove_setting('AppliedSettings', f'gpu_offset_{clock}_{gpu_key}')
+        else:
+            gpu_offsets[gpu_key] = dict(values)
+        self.save_settings()
+
+    def set_amd_power_setting(self, values):
+        """Remember AMD power limits ({key: mW}) for Apply on Boot"""
+        for key in self.applied_settings.get("amd_power", {}):
+            if key not in values:
+                self.config_manager.remove_setting('AppliedSettings', f'amd_power_{key}')
+        self.applied_settings["amd_power"] = dict(values)
+        self.save_settings()
+
+    def set_igpu_curve_optimizer_setting(self, offset):
+        """Remember the iGPU curve offset for Apply on Boot; 0 forgets it"""
+        if offset:
+            self.applied_settings["igpu_curve_optimizer"] = int(offset)
+        else:
+            self.applied_settings.pop("igpu_curve_optimizer", None)
+            self.config_manager.remove_setting('AppliedSettings', 'igpu_curve_optimizer')
+        self.save_settings()
+
+    def set_curve_optimizer_setting(self, offset):
+        """Remember the Curve Optimizer offset for Apply on Boot; 0 forgets it"""
+        if offset:
+            self.applied_settings["curve_optimizer"] = int(offset)
+        else:
+            self.applied_settings.pop("curve_optimizer", None)
+            self.config_manager.remove_setting('AppliedSettings', 'curve_optimizer')
         self.save_settings()
 
     def update_checkbutton_sensitivity(self):
@@ -301,22 +418,14 @@ class SettingsApplier:
             self.apply_on_boot_checkbutton.set_active(self.global_state.previous_boot_checkbutton_state)
             self.global_state.ignore_boot_checkbutton_toggle = False
 
-    def create_apply_script(self):
+    def generate_boot_script(self, settings, allow_empty=False):
+        """Content of the Apply on Boot script for settings (a dict like
+        applied_settings), or None if there is nothing to apply."""
         try:
-            # Check systemd compatibility before creating script
-            if not self.systemd_compatible:
-                self.logger.error("Cannot create apply script: systemd not compatible")
-                raise ValueError("Systemd not compatible")
-
-            # Load settings from config instead of JSON file
-            self.load_applied_settings()
-
             commands = []
 
-            self.logger.info(f"Loaded applied settings: {self.applied_settings}")
-
-            min_speeds = self.applied_settings.get("min_speeds", {})
-            max_speeds = self.applied_settings.get("max_speeds", {})
+            min_speeds = settings.get("min_speeds", {})
+            max_speeds = settings.get("max_speeds", {})
 
             for i in range(self.cpu_file_search.thread_count):
                 min_speed = min_speeds.get(str(i))
@@ -332,7 +441,7 @@ class SettingsApplier:
                     else:
                         self.logger.error(f"Scaling min or max file not found for thread {i}")
 
-            governor = self.applied_settings.get("governor")
+            governor = settings.get("governor")
             if governor and governor != "Select Governor":
                 for i in range(self.cpu_file_search.thread_count):
                     governor_file = self.cpu_file_search.cpu_files["governor_files"].get(i)
@@ -341,7 +450,7 @@ class SettingsApplier:
                     else:
                         self.logger.error(f"Governor file not found for thread {i}")
 
-            boost = self.applied_settings.get("boost")
+            boost = settings.get("boost")
             if boost is not None:
                 if self.cpu_file_search.cpu_type == "Other":
                     boost_value = '1' if boost else '0'
@@ -359,7 +468,7 @@ class SettingsApplier:
                     else:
                         self.logger.error(f"Intel boost file not found")
 
-            tdp = self.applied_settings.get("tdp")
+            tdp = settings.get("tdp")
             if tdp is not None:
                 tdp_file = self.cpu_file_search.intel_tdp_files.get("tdp")
                 if tdp_file:
@@ -367,11 +476,20 @@ class SettingsApplier:
                 else:
                     self.logger.error("TDP file not found")
 
-            pbo_offset = self.applied_settings.get("pbo_offset")
-            if pbo_offset is not None:
-                commands.append(self.create_pbo_command(pbo_offset))
+            amd_power = settings.get("amd_power")
+            if amd_power:
+                commands.append(" ".join(shlex.quote(a) for a in (
+                    os.path.realpath(sys.executable), '-I', self.AMD_POWER_SCRIPT,
+                    *[a for k, v in sorted(amd_power.items()) for a in (f'--{k}', str(v))])))
 
-            epb = self.applied_settings.get("epb")
+            offsets = [a for key, option in (("curve_optimizer", '--offset'),
+                                             ("igpu_curve_optimizer", '--igpu-offset'))
+                       if settings.get(key) for a in (option, str(int(settings[key])))]
+            if offsets:
+                commands.append(" ".join(shlex.quote(a) for a in (
+                    os.path.realpath(sys.executable), '-I', self.CURVE_OPTIMIZER_SCRIPT, *offsets)))
+
+            epb = settings.get("epb")
             if epb and epb != "Select Energy Performance Bias":
                 bias_value = int(epb.split()[0])
                 for i in range(self.cpu_file_search.thread_count):
@@ -381,47 +499,326 @@ class SettingsApplier:
                     else:
                         self.logger.error(f"Intel energy_perf_bias files not found for thread {i}")
 
-            gpu_clocks = self.applied_settings.get("gpu_clocks")
+            gpu_clocks = settings.get("gpu_clocks")
             gpu_manager = getattr(self, 'gpu_manager', None)
             if gpu_clocks and gpu_manager:
                 commands.extend(gpu_manager.boot_commands(gpu_clocks))
 
-            if not commands:
-                self.logger.error("No commands generated to execute.")
-                raise ValueError("No commands to execute.")
+            gpu_offsets = settings.get("gpu_offsets")
+            if gpu_offsets and gpu_manager:
+                commands.extend(gpu_manager.boot_offset_commands(gpu_offsets))
 
-            script_content = "#!/bin/bash\n" + "\n".join(commands)
+            if not commands and not allow_empty:
+                return None
 
-            # Write the script content to a temporary file
-            tmp_script_path = "/tmp/apply_linuxvitals_settings.sh"
-            with open(tmp_script_path, 'w') as f:
-                f.write(script_content)
-
-            self.logger.info("Command apply script created successfully in /tmp/")
-
-            return tmp_script_path
+            # Apply only on the hardware the settings were saved for: after a
+            # firmware, board, CPU or GPU change LinuxVitals checks them first
+            guard = system_fingerprint.bash_guard(
+                system_fingerprint.HARDWARE_ITEMS + self._gpu_identity_items(settings),
+                "LinuxVitals: the hardware or firmware changed since the settings were saved; "
+                "not applying them. Open LinuxVitals to check them.")
+            return "\n".join(["#!/bin/bash", guard] + (commands or ["# nothing to apply"])) + "\n"
         except Exception as e:
-            self.logger.error(f"Error creating command apply script: {e}")
+            self.logger.error(f"Error creating the Apply on Boot script: {e}")
             return None
 
-    def create_pbo_command(self, offset_value):
-        # Create the command to set the PBO curve offset value for all cores
-        commands = []
-        physical_cores = self.parse_cpu_info(self.cpu_file_search.proc_files['cpuinfo'])[2]
+    def _gpu_identity_items(self, settings):
+        """(path, kind) of the ids of the GPUs that settings has values for"""
+        gpu_manager = getattr(self, 'gpu_manager', None)
+        keys = set(settings.get("gpu_clocks", {})) | set(settings.get("gpu_offsets", {}))
+        return gpu_manager.gpu_identity_items(keys) if gpu_manager and keys else []
 
-        # Convert the positive offset_value to a negative offset
-        offset_value = -offset_value
+    def generate_service(self, settings):
+        # A GPU clock must be set after cix-gpu-tune.service (cix-gpu-dkms)
+        # has applied its own clocks. That service runs after
+        # multi-user.target, so ordering after it requires hooking into
+        # graphical.target instead (multi-user.target would be a cycle).
+        # After= on a unit that doesn't exist is ignored.
+        if settings.get("gpu_clocks"):
+            unit_order = "After=cix-gpu-tune.service\n"
+            wanted_by = "graphical.target"
+        else:
+            unit_order = ""
+            wanted_by = "multi-user.target"
+        # NVIDIA clock offsets: after the driver's persistence daemon
+        # (ignored if it isn't installed)
+        if settings.get("gpu_offsets"):
+            unit_order += "After=nvidia-persistenced.service\n"
 
-        # Convert offset_value to a 16-bit two's complement representation
-        if offset_value < 0:
-            offset_value = (1 << 16) + offset_value
+        return f"""[Unit]
+Description=Apply LinuxVitals settings
+{unit_order}
+[Service]
+Type=oneshot
+ExecStart={self.APPLY_SCRIPT_PATH}
+TimeoutSec=0
+RemainAfterExit=yes
 
-        for core_id in range(physical_cores):
-            # Calculate smu_args_value for each core
-            smu_args_value = ((core_id & 8) << 5 | core_id & 7) << 20 | (offset_value & 0xFFFF)
-            commands.append(f"echo {smu_args_value} | tee /sys/kernel/ryzen_smu_drv/smu_args > /dev/null")
-            commands.append(f"echo '0x35' | tee /sys/kernel/ryzen_smu_drv/mp1_smu_cmd > /dev/null")
-        return " && ".join(commands)
+[Install]
+WantedBy={wanted_by}
+"""
+
+    def install_boot_files_command(self, settings, start=False, allow_empty=False):
+        """Root shell command installing the boot script and service for
+        settings, or None if there is nothing to apply. The files are written
+        to a private temporary directory first (not a fixed /tmp path, which
+        another user could create beforehand)."""
+        script = self.generate_boot_script(settings, allow_empty=allow_empty)
+        if script is None:
+            return None
+        tmp_dir = tempfile.mkdtemp(prefix='linuxvitals-boot-')
+        script_path = os.path.join(tmp_dir, 'apply_linuxvitals_settings.sh')
+        service_path = os.path.join(tmp_dir, 'linuxvitals.service')
+        with open(script_path, 'w') as f:
+            f.write(script)
+        with open(service_path, 'w') as f:
+            f.write(self.generate_service(settings))
+        q = shlex.quote
+        install = (f"install -m 0755 -o root -g root {q(script_path)} {q(self.APPLY_SCRIPT_PATH)} && "
+                   f"install -m 0644 -o root -g root {q(service_path)} {q(self.SERVICE_PATH)} && "
+                   "systemctl daemon-reload && systemctl reenable linuxvitals.service")
+        if start:
+            install += " && systemctl start linuxvitals.service"
+        # Clean up the temporary files either way, keeping the exit status
+        return f"( {install} ); lv_status=$?; rm -rf {q(tmp_dir)}; exit $lv_status"
+
+    def apply_on_boot_active(self):
+        return os.path.exists(self.APPLY_SCRIPT_PATH) and os.path.exists(self.SERVICE_PATH)
+
+    @staticmethod
+    def merge_settings(base, pending):
+        """applied settings with pending changes applied on top: a GPU clock
+        of None (default) or all-zero GPU offsets remove that GPU's entry"""
+        merged = copy.deepcopy(base)
+        for key, value in pending.items():
+            if key in ("gpu_clocks", "gpu_offsets"):
+                group = merged.setdefault(key, {})
+                for gpu_key, v in value.items():
+                    if v is None or (isinstance(v, dict) and not any(v.values())):
+                        group.pop(gpu_key, None)
+                    else:
+                        group[gpu_key] = v
+                if not group:
+                    merged.pop(key)
+            elif value is None:
+                merged.pop(key, None)   # e.g. a Curve Optimizer offset reset to 0
+            else:
+                merged[key] = value
+        return merged
+
+    def boot_update_command(self, pending):
+        """For PrivilegedActions: while Apply on Boot is on, the command that
+        rewrites the boot script with pending (the setting being applied),
+        so it runs in the same password prompt as the setting itself"""
+        if not self.systemd_compatible or not self.apply_on_boot_active():
+            return None
+        merged = self.merge_settings(self.applied_settings, pending)
+        return self.install_boot_files_command(merged, allow_empty=True)
+
+    def create_apply_script(self):
+        """Write the boot script for the saved settings to a temporary file"""
+        self.load_applied_settings()
+        script = self.generate_boot_script(self.applied_settings)
+        if script is None:
+            self.logger.error("No commands generated to execute.")
+            return None
+        tmp_dir = tempfile.mkdtemp(prefix='linuxvitals-boot-')
+        path = os.path.join(tmp_dir, 'apply_linuxvitals_settings.sh')
+        with open(path, 'w') as f:
+            f.write(script)
+        return path
+
+    # ---- checking saved settings against the current hardware ----
+
+    def _drop(self, dropped, description, options):
+        for option in options:
+            self.config_manager.remove_setting('AppliedSettings', option)
+        dropped.append(description)
+        self.logger.warning(f"Saved setting dropped: {description}")
+
+    def validate_applied_settings(self):
+        """Drop saved settings that don't fit the current hardware any more
+        (after a kernel, firmware or hardware change). Returns a description
+        of each dropped setting."""
+        dropped = []
+        settings = self.applied_settings
+        cfs = self.cpu_file_search
+        files = cfs.cpu_files
+        try:
+            # CPU frequency limits: inside the allowed range (or the scale
+            # limits, if the user turned the range limit off)
+            min_speeds, max_speeds = settings.get("min_speeds", {}), settings.get("max_speeds", {})
+            if min_speeds or max_speeds:
+                cpu_manager = getattr(self, 'cpu_manager', None)
+                lows, highs = cpu_manager.get_allowed_cpu_frequency() if cpu_manager else ([], [])
+                unlimited = self.config_manager.get_setting('Settings', 'disable_scale_limits', 'False') == 'True'
+                for thread in sorted(set(min_speeds) | set(max_speeds), key=int):
+                    i = int(thread)
+                    lo_set, hi_set = min_speeds.get(thread), max_speeds.get(thread)
+                    if unlimited:
+                        lo, hi = self.global_state.SCALE_MIN, self.global_state.SCALE_MAX
+                    else:
+                        lo = lows[i] if i < len(lows) else None
+                        hi = highs[i] if i < len(highs) else None
+                    reason = None
+                    if i >= cfs.thread_count or not files['scaling_max_files'].get(i) \
+                            or not files['scaling_min_files'].get(i):
+                        reason = "this CPU thread has no frequency control now"
+                    elif lo_set is None or hi_set is None:
+                        reason = "incomplete setting"
+                    elif lo is None or not (lo - 1 <= lo_set <= hi_set <= hi + 1):
+                        reason = f"allowed now: {lo:.0f}-{hi:.0f} MHz" if lo is not None else "no allowed range"
+                    if reason:
+                        self._drop(dropped, f"CPU {i} frequency limits {lo_set or 0:.0f}-{hi_set or 0:.0f} MHz ({reason})",
+                                   [f"min_speed_thread_{thread}", f"max_speed_thread_{thread}"])
+
+            governor = settings.get("governor")
+            if governor:
+                available = set()
+                for path in files['available_governors_files'].values():
+                    try:
+                        with open(path) as f:
+                            available.update(f.read().split())
+                    except OSError:
+                        pass
+                if governor not in available:
+                    self._drop(dropped, f"CPU governor '{governor}' (not offered now)", ['governor'])
+
+            if "boost" in settings:
+                boost_files = [cfs.intel_boost_path] + list(files['boost_files'].values())
+                if not any(p and os.path.exists(p) for p in boost_files):
+                    self._drop(dropped, "CPU boost (no boost control now)", ['boost'])
+
+            if settings.get("epb") and not any(os.path.exists(p) for p in files['epb_files'].values()):
+                self._drop(dropped, "Intel energy performance bias (not available now)", ['epb'])
+
+            # TDP and PBO values can't be read back from the CPU, so they are
+            # only kept for the CPU they were set on
+            saved_cpu = settings.get("cpu_model")
+            cpu_changed = bool(saved_cpu) and saved_cpu != system_fingerprint.cpu_identity()
+            if "tdp" in settings:
+                if cpu_changed:
+                    self._drop(dropped, "TDP (set for a different CPU)", ['tdp'])
+                elif not cfs.intel_tdp_files.get("tdp"):
+                    self._drop(dropped, "TDP (no Intel TDP control now)", ['tdp'])
+            if "amd_power" in settings:
+                from utils import amd_power_limits
+                _codename, family = amd_power_limits.detect()
+                keys = {limit.key for limit in family.limits} if family else set()
+                text = ", ".join(f"{k} {v}" if k == 'mode' else f"{k} {v} °C" if k == 'tctl'
+                                 else f"{k} {v / 1000:g} W" for k, v in settings["amd_power"].items())
+                options = [f"amd_power_{k}" for k in settings["amd_power"]]
+                if cpu_changed:
+                    self._drop(dropped, f"AMD power limits {text} (set for a different CPU)", options)
+                elif not set(settings["amd_power"]) <= keys | {'mode'} or (
+                        'mode' in settings["amd_power"] and settings["amd_power"]['mode'] not in family.modes):
+                    self._drop(dropped, f"AMD power limits {text} (not supported on this CPU)", options)
+            if "igpu_curve_optimizer" in settings:
+                from utils import amd_curve_optimizer
+                igpu = amd_curve_optimizer.detect_igpu()
+                offset = settings["igpu_curve_optimizer"]
+                if cpu_changed or igpu is None or not igpu.low <= offset <= igpu.high:
+                    self._drop(dropped, f"iGPU curve offset {offset:+d} (not supported on this CPU)",
+                               ['igpu_curve_optimizer'])
+            if "curve_optimizer" in settings:
+                from utils import amd_curve_optimizer
+                family = amd_curve_optimizer.detect()
+                offset = settings["curve_optimizer"]
+                if cpu_changed:
+                    self._drop(dropped, f"Curve Optimizer {offset:+d} (set for a different CPU)", ['curve_optimizer'])
+                elif family is None or not family.low <= offset <= family.high:
+                    self._drop(dropped, f"Curve Optimizer {offset:+d} (not supported on this CPU)", ['curve_optimizer'])
+
+            gpu_manager = getattr(self, 'gpu_manager', None)
+            if gpu_manager:
+                for key, reason in gpu_manager.invalid_saved_clocks(settings.get("gpu_clocks", {})):
+                    self._drop(dropped, reason, ['gpu_clock' if key == 'legacy' else f'gpu_clock_{key}'])
+                for key, reason in gpu_manager.invalid_saved_offsets(settings.get("gpu_offsets", {})):
+                    self._drop(dropped, reason, [f'gpu_offset_core_{key}', f'gpu_offset_memory_{key}'])
+        except Exception as e:
+            self.logger.error(f"Error checking saved settings: {e}")
+
+        if dropped:
+            self.load_applied_settings()
+        return dropped
+
+    def check_saved_settings(self, system_changes, parent=None):
+        """At startup: drop saved settings that don't fit any more, and offer
+        to update the boot script if it no longer matches the settings (the
+        settings changed, or the kernel moved the files it writes to)."""
+        self.load_applied_settings()
+        dropped = self.validate_applied_settings()
+
+        boot_outdated = False
+        if self.systemd_compatible and self.apply_on_boot_active():
+            try:
+                with open(self.APPLY_SCRIPT_PATH) as f:
+                    installed = f.read()
+            except OSError:
+                installed = None
+            wanted = self.generate_boot_script(self.applied_settings, allow_empty=True)
+            boot_outdated = installed is not None and wanted is not None and installed != wanted
+
+        if system_changes:
+            self.logger.info("Checked saved settings after a system change: "
+                             f"{len(dropped)} dropped, boot script {'outdated' if boot_outdated else 'up to date'}")
+        if dropped or boot_outdated:
+            self.show_saved_settings_notice(dropped, boot_outdated, parent)
+
+    def update_boot_files(self, done=None):
+        """Rewrite the boot script and service for the saved settings"""
+        command = self.install_boot_files_command(self.applied_settings, allow_empty=True)
+        if not command:
+            return
+
+        def success():
+            self.logger.info("Apply on Boot script updated.")
+            if done:
+                done(None)
+
+        def failure(error):
+            self.logger.error(f"Updating the Apply on Boot script failed: {error}")
+            if done:
+                done(error)
+
+        self.privileged_actions.run_pkexec_command(command, success_callback=success, failure_callback=failure)
+
+    def show_saved_settings_notice(self, dropped, boot_outdated, parent=None):
+        try:
+            window = self.widget_factory.create_window("Saved Settings Checked", parent, 450, 100)
+            box = self.widget_factory.create_box(window)
+            lines = []
+            if dropped:
+                lines.append("These saved settings no longer fit this system and were removed:\n")
+                lines += [f"  \u2022 {d}" for d in dropped]
+                lines.append("")
+            if boot_outdated:
+                lines.append("The Apply on Boot script no longer matches your saved settings or\n"
+                             "this system (for example after a kernel or firmware update).\n"
+                             "Until it is updated, it applies the old settings at boot.")
+            label = self.widget_factory.create_label(
+                box, "\n".join(lines), margin_start=10, margin_end=10, margin_top=10, margin_bottom=10)
+            label.set_wrap(True)
+
+            buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            buttons.set_halign(Gtk.Align.END)
+            buttons.set_margin_end(10)
+            buttons.set_margin_bottom(10)
+            box.append(buttons)
+
+            if boot_outdated:
+                def update(_button):
+                    update_button.set_sensitive(False)
+                    def done(error):
+                        label.set_text("Apply on Boot script updated." if error is None
+                                       else f"Updating the Apply on Boot script failed: {error}")
+                    self.update_boot_files(done)
+                update_button = self.widget_factory.create_button(buttons, "Update Boot Script", update)
+            ok_button = self.widget_factory.create_button(buttons, "OK", lambda _b: window.close())
+            window.connect("close-request", lambda *_a: False)
+            window.present()
+        except Exception as e:
+            self.logger.error(f"Error showing saved settings notice: {e}")
 
     def create_systemd_service(self):
         try:
@@ -433,48 +830,10 @@ class SettingsApplier:
                 self.update_checkbutton_sensitivity()
                 return
 
-            tmp_script_path = self.create_apply_script()
-            if not tmp_script_path:
-                raise Exception("Failed to create command apply script")
-
-            # A GPU clock must be set after cix-gpu-tune.service (cix-gpu-dkms)
-            # has applied its own clocks. That service runs after
-            # multi-user.target, so ordering after it requires hooking into
-            # graphical.target instead (multi-user.target would be a cycle).
-            # After= on a unit that doesn't exist is ignored.
-            if self.applied_settings.get("gpu_clocks"):
-                unit_order = "After=cix-gpu-tune.service\n"
-                wanted_by = "graphical.target"
-            else:
-                unit_order = ""
-                wanted_by = "multi-user.target"
-
-            service_content = f"""[Unit]
-Description=Apply LinuxVitals settings
-{unit_order}
-[Service]
-Type=oneshot
-ExecStart=/usr/local/bin/apply_linuxvitals_settings.sh
-TimeoutSec=0
-RemainAfterExit=yes
-
-[Install]
-WantedBy={wanted_by}
-"""
-
-            # Write the service content to a temporary file
-            tmp_service_path = "/tmp/linuxvitals.service"
-            with open(tmp_service_path, 'w') as f:
-                f.write(service_content)
-
-            # Combine the commands for moving the files and setting up the systemd service
-            command = (
-                f'mv {tmp_service_path} {self.SERVICE_PATH} && '
-                f'mv {tmp_script_path} {self.APPLY_SCRIPT_PATH} && '
-                f'chmod +x {self.APPLY_SCRIPT_PATH} && '
-                'systemctl daemon-reload && '
-                'systemctl enable linuxvitals.service && '
-                'systemctl start linuxvitals.service')
+            self.load_applied_settings()
+            command = self.install_boot_files_command(self.applied_settings, start=True)
+            if not command:
+                raise Exception("No settings to apply on boot")
 
             # Define success and failure callbacks
             def success_callback():

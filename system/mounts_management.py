@@ -19,6 +19,7 @@
 import os
 import shutil
 import subprocess
+from utils.list_store_sync import sync_list_store
 import gi
 from typing import Optional, Dict, List, Tuple, Any
 from gi.repository import Gtk, GLib
@@ -56,6 +57,7 @@ class MountsManager:
         self.mounts_tree_view = None
         self.mounts_store = None
         self.mounts_selection = None
+        self._shown_rows = None  # rows last written to mounts_store
 
     def scan_mounts(self) -> List[MountInfo]:
         """Scan all mounted filesystems"""
@@ -200,10 +202,7 @@ class MountsManager:
             if not self.mounts_store:
                 return
             
-            # Clear existing data
-            self.mounts_store.clear()
-            
-            # Add mounts to store
+            rows = []
             for mount in self.mounts:
                 # Format sizes
                 total_gb = mount.total_space / MountsManagerConfig.BYTES_TO_GB
@@ -234,7 +233,7 @@ class MountsManager:
                 if len(options_display) > 50:
                     options_display = options_display[:47] + "..."
                 
-                self.mounts_store.append([
+                rows.append([
                     device_display,
                     mount.mountpoint,
                     mount.filesystem,
@@ -244,6 +243,9 @@ class MountsManager:
                     usage_str,
                     options_display
                 ])
+
+            # Mount points are unique, so they identify the rows
+            self._shown_rows = sync_list_store(self.mounts_store, rows, self._shown_rows, key_column=1)
                 
         except Exception as e:
             self.logger.error(f"Error updating mounts tree view: {e}")
